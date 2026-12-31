@@ -263,7 +263,13 @@ pub struct Settings {
     /// Check GitHub for a newer build on launch and install it.
     #[serde(default = "enabled")]
     pub auto_update: bool,
+    /// One-time upgrades already applied to this project (see [`Project::load`]).
+    #[serde(default)]
+    pub upgrades: u32,
 }
+
+/// Number of one-time upgrades this build knows about.
+const UPGRADES: u32 = 1;
 
 fn enabled() -> bool {
     true
@@ -296,6 +302,7 @@ impl Default for Settings {
                 twitch_refresh: String::new(),
             },
             auto_update: true,
+            upgrades: UPGRADES,
         }
     }
 }
@@ -478,7 +485,21 @@ impl Project {
             .max()
             .unwrap_or(0);
         p.next_id = p.next_id.max(max_id + 1);
+        p.upgrade();
         Ok(p)
+    }
+
+    /// Applies one-time upgrades to projects saved by older builds.
+    fn upgrade(&mut self) {
+        if self.settings.upgrades < 1 {
+            // The voice chain arrived after these mics were added: turn it on once.
+            for a in &mut self.audio {
+                if matches!(a.kind, AudioSourceKind::Microphone { .. }) {
+                    a.voice_fx = true;
+                }
+            }
+        }
+        self.settings.upgrades = UPGRADES;
     }
 
     /// Writes the project atomically (temp file + rename).
@@ -496,6 +517,27 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_projects_get_voice_on_their_mics_once() {
+        let mut p = Project::default();
+        let mic = p.add_audio("Mic", AudioSourceKind::Microphone { device_id: None });
+        let desk = p.add_audio("Desktop", AudioSourceKind::Desktop { device_id: None });
+        p.audio.iter_mut().for_each(|a| a.voice_fx = false);
+        p.settings.upgrades = 0;
+        let dir = std::env::temp_dir().join(format!("chimcast-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json");
+        p.save(&path).unwrap();
+        let mut q = Project::load(&path).unwrap();
+        assert!(q.audio.iter().find(|a| a.id == mic).unwrap().voice_fx);
+        assert!(!q.audio.iter().find(|a| a.id == desk).unwrap().voice_fx);
+        // Turning it off again sticks.
+        q.audio.iter_mut().for_each(|a| a.voice_fx = false);
+        q.save(&path).unwrap();
+        assert!(!Project::load(&path).unwrap().audio[0].voice_fx);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn default_project_has_display_and_audio() {

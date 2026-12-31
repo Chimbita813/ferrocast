@@ -3,6 +3,8 @@
 use egui::{Color32, CornerRadius, Margin, Stroke};
 
 pub const BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x17);
+/// The left rail, a shade darker than panels.
+pub const RAIL: Color32 = Color32::from_rgb(0x0E, 0x13, 0x20);
 pub const PANEL: Color32 = Color32::from_rgb(0x11, 0x18, 0x27);
 pub const CARD: Color32 = Color32::from_rgb(0x16, 0x1E, 0x2E);
 pub const RAISED: Color32 = Color32::from_rgb(0x1E, 0x28, 0x3B);
@@ -108,16 +110,4 @@ pub fn chip(
             ui.label(egui::RichText::new(text).color(fg).size(11.5));
         })
         .response
-}
-
-/// The main call-to-action button: filled, bold, tall.
-pub fn primary(text: &str, fill: Color32) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(text)
-            .strong()
-            .size(15.0)
-            .color(Color32::WHITE),
-    )
-    .fill(fill)
-    .corner_radius(CornerRadius::same(RADIUS))
 }

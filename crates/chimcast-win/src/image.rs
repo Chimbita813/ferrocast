@@ -67,3 +67,34 @@ pub fn load(device: &Device, path: &Path) -> Result<Frame> {
         })
     }
 }
+
+/// Decodes an image file scaled to fit `max_w` x `max_h`, as straight RGBA
+/// bytes for a small UI thumbnail. Returns (width, height, pixels).
+pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(
+            &HSTRING::from(path),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        let k = (max_w as f32 / w.max(1) as f32)
+            .min(max_h as f32 / h.max(1) as f32)
+            .min(1.0);
+        let (tw, th) = (
+            ((w as f32 * k) as u32).max(1),
+            ((h as f32 * k) as u32).max(1),
+        );
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)?;
+        let rgba = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &scaler)?;
+        let mut pixels = vec![0u8; (tw * th * 4) as usize];
+        rgba.CopyPixels(std::ptr::null(), tw * 4, &mut pixels)?;
+        Ok((tw, th, pixels))
+    }
+}
