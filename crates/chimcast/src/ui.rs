@@ -122,13 +122,18 @@ pub struct UiState {
     /// "You're live" celebration in progress.
     celebrate: Option<Instant>,
     was_running: bool,
-    /// A scene template download finished: (scene name, image path) or an error.
-    template: std::sync::Arc<std::sync::Mutex<Option<TemplateResult>>>,
-    template_busy: bool,
+    show_templates: bool,
+    /// The template artwork download has been started.
+    templates_fetching: bool,
+    /// Why the last template download failed.
+    template_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Scene card pictures, decoded once per file.
+    thumbs: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    /// Snapping is on unless this is set.
+    no_snap: bool,
+    /// Audio source picked from the mixer's "+" menu, added after the frame.
+    add_audio: Option<(String, AudioSourceKind)>,
 }
-
-/// A downloaded scene template: (scene name, image path), or why it failed.
-type TemplateResult = Result<(String, std::path::PathBuf), String>;
 
 /// Meter key for the master output.
 const MASTER: u64 = u64::MAX;
@@ -191,14 +196,37 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
     if let Some(msg) = alert {
         st.say(msg);
     }
-    let bar = |y| {
-        egui::Frame::new()
-            .fill(theme::BG)
-            .inner_margin(egui::Margin::symmetric(12, y))
-    };
     egui::Panel::top("header")
-        .frame(bar(8))
-        .show(ui, |ui| header(ui, st, engine));
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .inner_margin(egui::Margin::symmetric(14, 9)),
+        )
+        .show(ui, |ui| header(ui, st, project, engine));
+    egui::Panel::bottom("status")
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(egui::Margin::symmetric(12, 4)),
+        )
+        .show(ui, |ui| status_bar(ui, st, engine));
+    egui::Panel::left("rail")
+        .resizable(false)
+        .exact_size(RAIL_W)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::RAIL)
+                .inner_margin(egui::Margin::symmetric(6, 10)),
+        )
+        .show(ui, |ui| rail(ui, st));
+    if !st.hide_chat {
+        egui::Panel::right("chat")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(200.0)
+            .show(ui, |ui| chat_panel(ui, st, project));
+    }
     if st.show_tests {
         egui::Panel::top("test-widgets")
             .frame(
@@ -208,47 +236,53 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
             )
             .show(ui, |ui| test_widgets(ui, st, project));
     }
-    egui::Panel::bottom("status")
-        .frame(bar(4))
-        .show(ui, |ui| status_bar(ui, st, engine));
     egui::Panel::bottom("dock")
         .resizable(true)
-        .default_size(260.0)
-        .min_size(190.0)
+        .default_size(300.0)
+        .min_size(220.0)
         .frame(egui::Frame::new().fill(theme::BG).inner_margin(8))
         .show(ui, |ui| {
-            ui.columns(4, |cols| {
-                let card = |ui: &mut Ui, body: &mut dyn FnMut(&mut Ui)| {
-                    theme::card().show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        body(ui);
+            let w = ui.available_width();
+            let h = ui.available_height();
+            let gap = 8.0;
+            // Scenes and sources a little narrower than the mixer.
+            let widths = [w * 0.31, w * 0.29, w * 0.40 - 2.0 * gap];
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let card = |ui: &mut Ui, width: f32, body: &mut dyn FnMut(&mut Ui)| {
+                    ui.allocate_ui(Vec2::new(width, h), |ui| {
+                        theme::card().show(ui, |ui| {
+                            ui.set_width(width - 22.0);
+                            ui.set_height(h - 22.0);
+                            body(ui);
+                        });
                     });
                 };
-                card(&mut cols[0], &mut |ui| scenes(ui, st, project));
-                card(&mut cols[1], &mut |ui| sources(ui, st, project, engine));
-                card(&mut cols[2], &mut |ui| mixer(ui, st, project, engine));
-                card(&mut cols[3], &mut |ui| controls(ui, st, project, engine));
+                card(ui, widths[0], &mut |ui| scenes(ui, st, project));
+                card(ui, widths[1], &mut |ui| sources(ui, st, project, engine));
+                card(ui, widths[2], &mut |ui| mixer(ui, st, project, engine));
             });
         });
-    if st.hide_chat {
-        egui::Panel::right("chat-closed")
-            .resizable(false)
-            .show(ui, |ui| {
-                if ui.small_button("Chat").on_hover_text("Show chat").clicked() {
-                    st.hide_chat = false;
-                }
-            });
-    } else {
-        egui::Panel::right("chat")
-            .resizable(true)
-            .default_size(300.0)
-            .min_size(200.0)
-            .show(ui, |ui| chat_panel(ui, st, project));
-    }
     egui::CentralPanel::default_margins()
-        .frame(egui::Frame::new().fill(theme::BG).inner_margin(8))
-        .show(ui, |ui| preview(ui, st, project, engine));
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 8,
+                    top: 8,
+                    bottom: 0,
+                }),
+        )
+        .show(ui, |ui| {
+            add_bar(ui, st, project);
+            ui.add_space(4.0);
+            preview(ui, st, project, engine);
+        });
 
+    if st.show_templates {
+        templates_window(ui.ctx(), st, project);
+    }
     if st.show_token {
         token_dialog(ui.ctx(), st, project);
     }
@@ -269,6 +303,8 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
     *project != before
 }
 
+const RAIL_W: f32 = 74.0;
+
 fn heading(ui: &mut Ui, text: &str) {
     let title = egui::RichText::new(text.to_uppercase())
         .size(11.0)
@@ -279,8 +315,60 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// Logo, name and build on the left; live/recording badges and Settings on the right.
-fn header(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
+/// A button filled with a left-to-right gradient, painted by hand (egui
+/// buttons are flat). Used for the one action that matters most: Go Live.
+fn gradient_button(
+    ui: &mut Ui,
+    size: Vec2,
+    text: &str,
+    left: Color32,
+    right: Color32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (left, right) = if response.hovered() {
+        (left.gamma_multiply(1.15), right.gamma_multiply(1.15))
+    } else {
+        (left, right)
+    };
+    let p = ui.painter();
+    // Soft glow behind it.
+    for i in 1..=4 {
+        let g = rect.expand(i as f32 * 2.0);
+        p.rect_filled(
+            g,
+            CornerRadius::same(theme::RADIUS + i * 2),
+            left.gamma_multiply(0.06),
+        );
+    }
+    let mut mesh = egui::Mesh::default();
+    let r = rect.shrink(0.0);
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(r.left_top(), left);
+    mesh.colored_vertex(r.right_top(), right);
+    mesh.colored_vertex(r.right_bottom(), right);
+    mesh.colored_vertex(r.left_bottom(), left);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+    // Round the corners by painting the mesh, then masking the corners with the header colour.
+    p.add(egui::Shape::mesh(mesh));
+    p.rect_stroke(
+        rect.expand(1.5),
+        CornerRadius::same(theme::RADIUS + 2),
+        Stroke::new(3.0, theme::BG),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(15.5),
+        Color32::WHITE,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Logo on the left, current scene in the middle, Go Live and REC on the right.
+fn header(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut Engine) {
     let logo = st
         .logo
         .get_or_insert_with(|| {
@@ -292,56 +380,748 @@ fn header(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
             )
         })
         .id();
+    let full = ui.available_rect_before_wrap();
     ui.horizontal(|ui| {
+        ui.set_min_height(38.0);
         ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
             logo,
-            [26.0, 26.0],
+            [30.0, 30.0],
         )));
         let name = egui::RichText::new("Chimcast")
-            .size(19.0)
+            .size(20.0)
             .strong()
             .color(theme::TEXT);
         ui.add(egui::Label::new(name).selectable(false));
         theme::chip(ui, st.build.clone(), theme::WEAK, theme::CARD);
-        ui.add_space(16.0);
-        ui.toggle_value(&mut st.show_tests, "Test Widgets")
-            .on_hover_text("Play test follows, subs, bits and more on your Streamlabs alerts");
+
+        // Current scene, centred in the header.
+        let pill = format!("Scene  ·  {}", project.active().name);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(pill, egui::FontId::proportional(13.5), theme::TEXT);
+        let pill_rect =
+            ERect::from_center_size(full.center(), galley.size() + Vec2::new(28.0, 12.0));
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(16), theme::RAISED);
+        ui.painter().galley(
+            pill_rect.center() - galley.size() / 2.0,
+            galley,
+            theme::TEXT,
+        );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Settings").clicked() {
-                st.show_settings = true;
-            }
-            // A dot that breathes once a second while on air.
-            let pulse = |ui: &mut Ui| {
-                let t = ui.input(|i| i.time) as f32;
-                0.55 + 0.45 * (t * std::f32::consts::TAU).sin().abs()
-            };
+            go_live_button(ui, st, project, engine);
+            ui.add_space(4.0);
+            record_button(ui, st, project, engine);
+            ui.add_space(4.0);
             if engine.stats().master.voice_active {
                 theme::chip(ui, "ON MIC", theme::BG, theme::CYAN)
                     .on_hover_text("Your voice chain hears you talking");
             }
-            if engine.recording_status().is_some() {
-                let a = pulse(ui);
-                theme::chip(
-                    ui,
-                    format!("REC  {}", elapsed(st.recording_started)),
-                    Color32::WHITE,
-                    theme::LIVE.gamma_multiply(0.35 + 0.4 * a),
+        });
+    });
+}
+
+fn go_live_button(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut Engine) {
+    let size = Vec2::new(150.0, 38.0);
+    let pulse = {
+        let t = ui.input(|i| i.time) as f32;
+        0.55 + 0.45 * (t * std::f32::consts::TAU * 0.5).sin().abs()
+    };
+    match engine.streaming_status() {
+        None if st.countdown.is_some() => {
+            if gradient_button(ui, size, "Cancel", theme::RAISED, theme::RAISED).clicked() {
+                st.countdown = None;
+            }
+        }
+        None => {
+            let r = gradient_button(ui, size, "GO LIVE", theme::ACCENT, theme::CYAN);
+            let r = match &st.stream_error {
+                Some(e) => r.on_hover_text(format!("Last try failed: {e}")),
+                None => r.on_hover_text("Start streaming after a 3 second countdown"),
+            };
+            if r.clicked() {
+                if project.settings.stream.key.trim().is_empty() {
+                    // No key yet: ask for one instead of failing quietly.
+                    st.show_connect = true;
+                } else {
+                    st.stream_error = None;
+                    st.countdown = Some(Instant::now());
+                }
+            }
+        }
+        Some(s) => {
+            let (label, fill) = match &s.state {
+                OutputState::Starting => ("Connecting...".to_string(), theme::RAISED),
+                OutputState::Running => (
+                    format!("END  {}", elapsed(st.streaming_started)),
+                    theme::LIVE.gamma_multiply(pulse),
+                ),
+                OutputState::Failed(_) | OutputState::Stopped => {
+                    ("Stream ended".to_string(), theme::RAISED)
+                }
+            };
+            let mut r = gradient_button(ui, size, &label, fill, fill);
+            r = match &s.state {
+                OutputState::Failed(e) => r.on_hover_text(format!("{e}. Click to reset.")),
+                OutputState::Running if s.dropped_packets > 0 => r.on_hover_text(format!(
+                    "{} packets dropped (network too slow). Click to end the stream.",
+                    s.dropped_packets
+                )),
+                _ => r.on_hover_text("Click to end the stream"),
+            };
+            if r.clicked() {
+                engine.stop_streaming();
+                st.streaming_started = None;
+            }
+        }
+    }
+}
+
+fn record_button(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut Engine) {
+    let size = Vec2::new(0.0, 38.0);
+    match engine.recording_status() {
+        None => {
+            let b = egui::Button::new(
+                egui::RichText::new("●  REC")
+                    .strong()
+                    .size(14.0)
+                    .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.5, theme::LIVE))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .min_size(Vec2::new(86.0, size.y));
+            if ui
+                .add(b)
+                .on_hover_text("Start recording to a file")
+                .clicked()
+            {
+                match engine.start_recording(project) {
+                    Ok(path) => {
+                        st.recording_started = Some(Instant::now());
+                        st.say(format!("Recording to {}", path.display()));
+                    }
+                    Err(e) => st.say(format!("Can't record: {e}")),
+                }
+            }
+        }
+        Some((s, _)) => {
+            let label = format!(
+                "■  {}  ·  {} MB",
+                elapsed(st.recording_started),
+                s.bytes / (1024 * 1024)
+            );
+            let b = egui::Button::new(egui::RichText::new(label).strong().color(Color32::WHITE))
+                .fill(theme::LIVE.gamma_multiply(0.6))
+                .corner_radius(CornerRadius::same(theme::RADIUS))
+                .min_size(Vec2::new(86.0, size.y));
+            let mut r = ui.add(b);
+            if let OutputState::Failed(e) = &s.state {
+                r = r.on_hover_text(e.as_str());
+            }
+            if r.on_hover_text("Stop recording").clicked() {
+                engine.stop_recording();
+                st.recording_started = None;
+                st.say("Recording saved");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RailIcon {
+    Studio,
+    Templates,
+    Alerts,
+    Chat,
+    Settings,
+}
+
+/// Paints a small line icon in the Chimcast style.
+fn paint_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color32) {
+    let s = Stroke::new(1.8, color);
+    match icon {
+        RailIcon::Studio => {
+            p.rect_stroke(
+                ERect::from_center_size(c, Vec2::new(20.0, 14.0)),
+                CornerRadius::same(3),
+                s,
+                StrokeKind::Middle,
+            );
+            p.rect_filled(
+                ERect::from_center_size(c + Vec2::new(4.0, 2.0), Vec2::new(7.0, 5.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        RailIcon::Templates => {
+            // Four-point sparkle.
+            let pts: Vec<Pos2> = (0..8)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
+                    let r = if i % 2 == 0 { 10.0 } else { 3.0 };
+                    c + Vec2::angled(a) * r
+                })
+                .collect();
+            p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        RailIcon::Alerts => {
+            // Bell: dome, rim, clapper.
+            let dome: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI + i as f32 / 12.0 * std::f32::consts::PI;
+                    c + Vec2::new(0.0, 1.0) + Vec2::new(a.cos() * 7.0, a.sin() * 8.0)
+                })
+                .collect();
+            p.add(egui::Shape::line(dome, s));
+            p.line_segment([c + Vec2::new(-7.0, 1.0), c + Vec2::new(-8.5, 6.0)], s);
+            p.line_segment([c + Vec2::new(7.0, 1.0), c + Vec2::new(8.5, 6.0)], s);
+            p.line_segment([c + Vec2::new(-9.5, 6.0), c + Vec2::new(9.5, 6.0)], s);
+            p.circle_filled(c + Vec2::new(0.0, 9.0), 2.0, color);
+        }
+        RailIcon::Chat => {
+            p.rect_stroke(
+                ERect::from_center_size(c - Vec2::new(0.0, 2.0), Vec2::new(20.0, 13.0)),
+                CornerRadius::same(4),
+                s,
+                StrokeKind::Middle,
+            );
+            p.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-5.0, 4.5),
+                    c + Vec2::new(-7.0, 9.0),
+                    c + Vec2::new(0.0, 4.5),
+                ],
+                s,
+            ));
+        }
+        RailIcon::Settings => {
+            p.circle_stroke(c, 5.5, s);
+            for i in 0..8 {
+                let a = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                p.line_segment([c + a * 7.0, c + a * 10.0], Stroke::new(2.6, color));
+            }
+        }
+    }
+}
+
+/// One button in the left rail: icon over a small label.
+fn rail_button(ui: &mut Ui, icon: RailIcon, label: &str, on: bool, tip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(RAIL_W - 12.0, 54.0), Sense::click());
+    let p = ui.painter();
+    let hovered = response.hovered();
+    if on || hovered {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(10),
+            if on { theme::RAISED } else { theme::CARD },
+        );
+    }
+    if on {
+        p.rect_filled(
+            ERect::from_min_size(
+                rect.min + Vec2::new(0.0, 10.0),
+                Vec2::new(3.0, rect.height() - 20.0),
+            ),
+            CornerRadius::same(2),
+            theme::ACCENT,
+        );
+    }
+    let color = if on || hovered {
+        Color32::WHITE
+    } else {
+        theme::WEAK
+    };
+    paint_icon(p, rect.center() - Vec2::new(0.0, 8.0), icon, color);
+    p.text(
+        rect.center() + Vec2::new(0.0, 15.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        color,
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// The left rail, like Streamlabs: the studio, templates, test alerts, chat, settings.
+fn rail(ui: &mut Ui, st: &mut UiState) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        rail_button(
+            ui,
+            RailIcon::Studio,
+            "Studio",
+            true,
+            "Your scenes and sources",
+        );
+        if rail_button(
+            ui,
+            RailIcon::Templates,
+            "Templates",
+            st.show_templates,
+            "Ready-made Starting Soon, BRB, Ending and Just Chatting scenes",
+        ) {
+            st.show_templates = !st.show_templates;
+        }
+        if rail_button(
+            ui,
+            RailIcon::Alerts,
+            "Test alerts",
+            st.show_tests,
+            "Play test follows, subs, bits and more on your Streamlabs alerts",
+        ) {
+            st.show_tests = !st.show_tests;
+        }
+        if rail_button(
+            ui,
+            RailIcon::Chat,
+            "Chat",
+            !st.hide_chat,
+            "Show or hide Twitch chat",
+        ) {
+            st.hide_chat = !st.hide_chat;
+        }
+        let left = ui.available_height() - 58.0;
+        if left > 0.0 {
+            ui.add_space(left);
+        }
+        if rail_button(
+            ui,
+            RailIcon::Settings,
+            "Settings",
+            st.show_settings,
+            "Video, encoder, stream key and more",
+        ) {
+            st.show_settings = !st.show_settings;
+        }
+    });
+}
+
+/// One-click add buttons above the preview, and the Snap toggle.
+fn add_bar(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding = Vec2::new(11.0, 6.0);
+        let label = egui::RichText::new("ADD")
+            .size(11.0)
+            .strong()
+            .extra_letter_spacing(1.2)
+            .color(theme::WEAK);
+        ui.add(egui::Label::new(label).selectable(false));
+        let cams = devices::webcams().unwrap_or_default();
+        if cams.len() == 1 {
+            if ui.button("Webcam").on_hover_text(&cams[0].name).clicked() {
+                let c = &cams[0];
+                add_source(
+                    project,
+                    st,
+                    c.name.clone(),
+                    VideoSourceKind::Webcam {
+                        device_id: c.id.clone(),
+                    },
                 );
             }
-            if let Some(s) = engine.streaming_status() {
-                let (text, bg) = match s.state {
-                    OutputState::Running => (
-                        format!("LIVE  {}", elapsed(st.streaming_started)),
-                        theme::LIVE.gamma_multiply(pulse(ui)),
-                    ),
-                    OutputState::Starting => ("CONNECTING".into(), theme::RAISED),
-                    _ => ("OFFLINE".into(), theme::RAISED),
-                };
-                theme::chip(ui, text, Color32::WHITE, bg);
+        } else {
+            ui.menu_button("Webcam", |ui| {
+                if cams.is_empty() {
+                    ui.label("No cameras found");
+                }
+                for c in &cams {
+                    if ui.button(&c.name).clicked() {
+                        add_source(
+                            project,
+                            st,
+                            c.name.clone(),
+                            VideoSourceKind::Webcam {
+                                device_id: c.id.clone(),
+                            },
+                        );
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.menu_button("Display", |ui| {
+            for (i, m) in devices::monitors().iter().enumerate() {
+                if ui.button(&m.name).clicked() {
+                    add_source(
+                        project,
+                        st,
+                        format!("Display {}", i + 1),
+                        VideoSourceKind::Monitor { index: i as u32 },
+                    );
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Window", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(400.0)
+                .show(ui, |ui| {
+                    for w in devices::windows() {
+                        let label = match &w.exe {
+                            Some(exe) => format!("[{exe}] {}", w.title),
+                            None => w.title.clone(),
+                        };
+                        if ui.button(label).clicked() {
+                            let name = w.exe.clone().unwrap_or_else(|| w.title.clone());
+                            add_source(
+                                project,
+                                st,
+                                name,
+                                VideoSourceKind::Window {
+                                    title: w.title,
+                                    exe: w.exe,
+                                },
+                            );
+                            ui.close();
+                        }
+                    }
+                });
+        });
+        if ui.button("Image").clicked() {
+            st.add_dialog = Some(AddDialog::Image);
+        }
+        if ui.button("Browser").clicked() {
+            st.add_dialog = Some(AddDialog::Browser);
+        }
+        if ui
+            .button("Alert box")
+            .on_hover_text("Your Streamlabs alerts for follows, subs and donations")
+            .clicked()
+        {
+            st.add_dialog = Some(AddDialog::Widget(0));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let on = !st.no_snap;
+            let text = if on { "Snap on" } else { "Snap off" };
+            let b = egui::Button::new(egui::RichText::new(text).color(if on {
+                Color32::from_rgb(0xC4, 0xB5, 0xFD)
+            } else {
+                theme::WEAK
+            }))
+            .fill(if on {
+                theme::ACCENT.gamma_multiply(0.2)
+            } else {
+                theme::RAISED
+            })
+            .stroke(Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER }));
+            if ui
+                .add(b)
+                .on_hover_text("Sources snap to the canvas edges, its centre and each other while you drag. Hold Alt to skip it once.")
+                .clicked()
+            {
+                st.no_snap = !st.no_snap;
             }
         });
     });
+}
+
+/// A colour per scene for cards without a picture, from its id.
+fn scene_tint(id: Id) -> Color32 {
+    const TINTS: [Color32; 5] = [
+        Color32::from_rgb(0x3B, 0x2A, 0x6E),
+        Color32::from_rgb(0x12, 0x4A, 0x5A),
+        Color32::from_rgb(0x1E, 0x3A, 0x5F),
+        Color32::from_rgb(0x4A, 0x1F, 0x4F),
+        Color32::from_rgb(0x1F, 0x4A, 0x3A),
+    ];
+    TINTS[(id.0 % TINTS.len() as u64) as usize]
+}
+
+/// A small texture of an image file for scene cards, decoded once.
+fn thumb(ctx: &egui::Context, st: &mut UiState, path: &std::path::Path) -> Option<egui::TextureId> {
+    st.thumbs
+        .entry(path.to_path_buf())
+        .or_insert_with(|| {
+            let (w, h, px) = chimcast_win::image::thumbnail(path, 320, 180).ok()?;
+            Some(ctx.load_texture(
+                format!("thumb:{}", path.display()),
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px),
+                egui::TextureOptions::LINEAR,
+            ))
+        })
+        .as_ref()
+        .map(|t| t.id())
+}
+
+/// A scene card: picture (its bottom image, or a tint and its initial) and name.
+fn scene_card(
+    ui: &mut Ui,
+    size: Vec2,
+    name: &str,
+    picture: Option<egui::TextureId>,
+    tint: Color32,
+    on: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let name_h = 22.0;
+    let pic = ERect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - name_h));
+    p.rect_filled(rect, CornerRadius::same(7), theme::RAISED);
+    match picture {
+        Some(tex) => {
+            p.image(
+                tex,
+                pic,
+                ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(pic.left_top(), tint);
+            mesh.colored_vertex(pic.right_top(), tint.gamma_multiply(0.6));
+            mesh.colored_vertex(pic.right_bottom(), theme::BG);
+            mesh.colored_vertex(pic.left_bottom(), tint.gamma_multiply(0.6));
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(egui::Shape::mesh(mesh));
+            let initial: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
+            p.text(
+                pic.center(),
+                egui::Align2::CENTER_CENTER,
+                initial,
+                egui::FontId::proportional(pic.height() * 0.5),
+                Color32::from_white_alpha(150),
+            );
+        }
+    }
+    p.text(
+        Pos2::new(rect.min.x + 7.0, rect.max.y - name_h / 2.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(12.0),
+        if on { Color32::WHITE } else { theme::TEXT },
+    );
+    let stroke = if on {
+        Stroke::new(2.0, theme::ACCENT)
+    } else if response.hovered() {
+        Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6))
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    p.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn scenes(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
+    heading(ui, "Scenes");
+    let cols = 3usize;
+    let gap = 7.0;
+    let w = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
+    let size = Vec2::new(w, w * 9.0 / 16.0 + 22.0);
+    let active = project.active_scene;
+    let mut clicked = None;
+    let mut remove = None;
+    let mut add = false;
+    let ctx = ui.ctx().clone();
+    egui::ScrollArea::vertical()
+        .id_salt("scenes")
+        .max_height(ui.available_height() - 30.0)
+        .show(ui, |ui| {
+            let cards: Vec<(Id, String, Option<std::path::PathBuf>)> = project
+                .scenes
+                .iter()
+                .map(|s| {
+                    let image = s.items.iter().find_map(|i| match &i.source {
+                        VideoSourceKind::Image { path } if i.visible => Some(path.clone()),
+                        _ => None,
+                    });
+                    (s.id, s.name.clone(), image)
+                })
+                .collect();
+            let total = cards.len() + 1;
+            for row in 0..total.div_ceil(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for col in 0..cols {
+                        let i = row * cols + col;
+                        if i < cards.len() {
+                            let (id, name, image) = &cards[i];
+                            let picture = image.as_deref().and_then(|p| thumb(&ctx, st, p));
+                            let r =
+                                scene_card(ui, size, name, picture, scene_tint(*id), *id == active);
+                            if r.clicked() {
+                                clicked = Some(*id);
+                            }
+                            r.context_menu(|ui| {
+                                if ui.button("Remove scene").clicked() {
+                                    remove = Some(*id);
+                                    ui.close();
+                                }
+                            });
+                        } else if i == cards.len() {
+                            let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                            let p = ui.painter();
+                            let stroke = if r.hovered() {
+                                Stroke::new(1.0, theme::ACCENT)
+                            } else {
+                                Stroke::new(1.0, theme::BORDER)
+                            };
+                            p.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+                            p.text(
+                                rect.center() - Vec2::new(0.0, 8.0),
+                                egui::Align2::CENTER_CENTER,
+                                "+",
+                                egui::FontId::proportional(24.0),
+                                theme::WEAK,
+                            );
+                            p.text(
+                                Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                egui::Align2::CENTER_CENTER,
+                                "New scene",
+                                egui::FontId::proportional(11.5),
+                                theme::WEAK,
+                            );
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                add = true;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(gap - ui.spacing().item_spacing.y);
+            }
+        });
+    if let Some(id) = clicked {
+        project.active_scene = id;
+        st.selected = None;
+    }
+    if add {
+        let n = project.scenes.len() + 1;
+        project.active_scene = project.add_scene(&format!("Scene {n}"));
+        st.selected = None;
+    }
+    if let Some(id) = remove {
+        project.remove_scene(id);
+        st.selected = None;
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut project.active_mut().name)
+                .desired_width(ui.available_width() - 90.0),
+        )
+        .on_hover_text("Rename this scene");
+        if ui
+            .button("Templates")
+            .on_hover_text("Starting Soon, Be Right Back, Ending and Just Chatting scenes")
+            .clicked()
+        {
+            st.show_templates = true;
+        }
+    });
+}
+
+/// Ready-made scenes with Chimcast artwork: (scene name, file in assets/scenes).
+const TEMPLATES: &[(&str, &str)] = &[
+    ("Starting Soon", "starting-soon.jpg"),
+    ("Be Right Back", "be-right-back.jpg"),
+    ("Ending", "ending.jpg"),
+    ("Just Chatting", "just-chatting.jpg"),
+];
+
+fn template_path(file: &str) -> std::path::PathBuf {
+    crate::logger::data_dir().join("scenes").join(file)
+}
+
+/// Templates window: the artwork downloads once in the background (it isn't
+/// built into the exe, so Chimcast stays small); click a picture to add it.
+fn templates_window(ctx: &egui::Context, st: &mut UiState, project: &mut Project) {
+    if !st.templates_fetching {
+        st.templates_fetching = true;
+        let repo = st.repo.clone();
+        let error = st.template_error.clone();
+        std::thread::spawn(move || {
+            for &(_, file) in TEMPLATES {
+                let url =
+                    format!("https://raw.githubusercontent.com/{repo}/main/assets/scenes/{file}");
+                if let Err(e) = fetch_template(&url, &template_path(file)) {
+                    log::warn!("template {file}: {e}");
+                    *error.lock().unwrap() = Some(e);
+                }
+            }
+        });
+    }
+    let mut open = true;
+    let mut chosen = None;
+    egui::Window::new("Scene templates")
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label("Click one to add it as a new scene, then put your webcam and alerts on top.");
+            ui.add_space(6.0);
+            let size = Vec2::new(240.0, 240.0 * 9.0 / 16.0 + 22.0);
+            for pair in TEMPLATES.chunks(2) {
+                ui.horizontal(|ui| {
+                    for &(name, file) in pair {
+                        let path = template_path(file);
+                        let picture = if path.exists() {
+                            thumb(ctx, st, &path)
+                        } else {
+                            None
+                        };
+                        let r = scene_card(ui, size, name, picture, theme::RAISED, false);
+                        if picture.is_none() {
+                            ui.painter().text(
+                                r.rect.center() - Vec2::new(0.0, 11.0),
+                                egui::Align2::CENTER_CENTER,
+                                "downloading...",
+                                egui::FontId::proportional(12.0),
+                                theme::WEAK,
+                            );
+                        } else if r.clicked() {
+                            chosen = Some((name, path));
+                        }
+                    }
+                });
+            }
+            if let Some(e) = st.template_error.lock().unwrap().clone() {
+                ui.colored_label(Color32::LIGHT_RED, format!("Couldn't download: {e}"));
+                if ui.button("Try again").clicked() {
+                    *st.template_error.lock().unwrap() = None;
+                    st.templates_fetching = false;
+                }
+            }
+        });
+    if !open {
+        st.show_templates = false;
+    }
+    if let Some((name, path)) = chosen {
+        let (cw, ch) = project.canvas_size();
+        let scene = project.add_scene(name);
+        project.active_scene = scene;
+        if let Some(id) = project.add_item(scene, "Background", VideoSourceKind::Image { path }) {
+            if let Some(item) = project.active_mut().item_mut(id) {
+                item.rect = Rect::new(0.0, 0.0, cw, ch);
+            }
+        }
+        st.selected = None;
+        st.show_templates = false;
+        st.say(format!(
+            "Added the {name} scene. Add your webcam or alerts on top."
+        ));
+    }
+}
+
+/// Downloads a template image unless it's already on disk.
+fn fetch_template(url: &str, path: &std::path::Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    let bytes = chimcast_win::http::get(url, "Chimcast", "image/*", 16 * 1024 * 1024)
+        .map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Write then rename, so a half-finished download is never used.
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn status_bar(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
@@ -385,129 +1165,6 @@ fn status_bar(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
             }
         }
     });
-}
-
-fn scenes(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
-    heading(ui, "Scenes");
-    egui::ScrollArea::vertical()
-        .id_salt("scenes")
-        .max_height(ui.available_height() - 60.0)
-        .show(ui, |ui| {
-            let active = project.active_scene;
-            let mut clicked = None;
-            for scene in &project.scenes {
-                if ui
-                    .selectable_label(scene.id == active, &scene.name)
-                    .clicked()
-                {
-                    clicked = Some(scene.id);
-                }
-            }
-            if let Some(id) = clicked {
-                project.active_scene = id;
-                st.selected = None;
-            }
-        });
-    ui.text_edit_singleline(&mut project.active_mut().name)
-        .on_hover_text("Rename scene");
-    ui.horizontal(|ui| {
-        if ui.button("+").on_hover_text("Add scene").clicked() {
-            let n = project.scenes.len() + 1;
-            project.active_scene = project.add_scene(&format!("Scene {n}"));
-            st.selected = None;
-        }
-        if ui.button("−").on_hover_text("Remove scene").clicked() {
-            let id = project.active_scene;
-            project.remove_scene(id);
-            st.selected = None;
-        }
-        templates(ui, st, project);
-    });
-}
-
-/// Ready-made scenes with Chimcast artwork: (scene name, file in assets/scenes).
-const TEMPLATES: &[(&str, &str)] = &[
-    ("Starting Soon", "starting-soon.jpg"),
-    ("Be Right Back", "be-right-back.jpg"),
-    ("Ending", "ending.jpg"),
-    ("Just Chatting", "just-chatting.jpg"),
-];
-
-/// "Templates" menu: downloads the artwork once (it isn't built into the
-/// exe, so Chimcast stays small) and adds a scene with it as the background.
-fn templates(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
-    let done = st.template.lock().unwrap().take();
-    match done {
-        Some(Ok((name, path))) => {
-            st.template_busy = false;
-            let (cw, ch) = project.canvas_size();
-            let scene = project.add_scene(name.as_str());
-            project.active_scene = scene;
-            if let Some(id) = project.add_item(scene, "Background", VideoSourceKind::Image { path })
-            {
-                if let Some(item) = project.active_mut().item_mut(id) {
-                    item.rect = Rect::new(0.0, 0.0, cw, ch);
-                }
-                // The background goes under anything added later.
-                st.selected = Some(id);
-            }
-            st.say(format!(
-                "Added the {name} scene. Add your webcam or alerts on top."
-            ));
-        }
-        Some(Err(e)) => {
-            st.template_busy = false;
-            st.say(format!("Couldn't get the template: {e}"));
-        }
-        None => {}
-    }
-    let label = if st.template_busy {
-        "Templates..."
-    } else {
-        "Templates"
-    };
-    ui.add_enabled_ui(!st.template_busy, |ui| {
-        ui.menu_button(label, |ui| {
-            ui.label(egui::RichText::new("Add a ready-made scene").weak());
-            for &(name, file) in TEMPLATES {
-                if ui.button(name).clicked() {
-                    ui.close();
-                    st.template_busy = true;
-                    let url = format!(
-                        "https://raw.githubusercontent.com/{}/main/assets/scenes/{file}",
-                        st.repo
-                    );
-                    let path = crate::logger::data_dir().join("scenes").join(file);
-                    let out = st.template.clone();
-                    let name = name.to_string();
-                    std::thread::spawn(move || {
-                        let result = fetch_template(&url, &path).map(|()| (name, path));
-                        *out.lock().unwrap() = Some(result);
-                    });
-                }
-            }
-        })
-        .response
-        .on_hover_text(
-            "Starting Soon, Be Right Back, Ending and Just Chatting scenes with matching art",
-        );
-    });
-}
-
-/// Downloads a template image unless it's already on disk.
-fn fetch_template(url: &str, path: &std::path::Path) -> Result<(), String> {
-    if path.exists() {
-        return Ok(());
-    }
-    let bytes = chimcast_win::http::get(url, "Chimcast", "image/*", 16 * 1024 * 1024)
-        .map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    // Write then rename, so a half-finished download is never used.
-    let tmp = path.with_extension("part");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn add_source(project: &mut Project, st: &mut UiState, name: String, kind: VideoSourceKind) {
@@ -1522,47 +2179,6 @@ fn db_to_meter(db: f32) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
-/// A segmented level meter: green, then yellow from -12 dB, red from -3 dB,
-/// with a peak-hold tick.
-fn meter(ui: &mut Ui, m: &MeterState, height: f32) {
-    const SEGMENTS: usize = 40;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    let gap = 1.5;
-    let w = (rect.width() - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32;
-    let color_at = |t: f32| {
-        let db = t * 60.0 - 60.0;
-        if db > -3.0 {
-            theme::LIVE
-        } else if db > -12.0 {
-            theme::WARN
-        } else {
-            theme::GOOD
-        }
-    };
-    for i in 0..SEGMENTS {
-        let t = (i as f32 + 0.5) / SEGMENTS as f32;
-        let color = if t <= m.level {
-            color_at(t)
-        } else {
-            color_at(t).gamma_multiply(0.12)
-        };
-        let x = rect.min.x + i as f32 * (w + gap);
-        let seg = ERect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(w, rect.height()));
-        p.rect_filled(seg, CornerRadius::same(1), color);
-    }
-    if m.peak > 0.02 {
-        let x = rect.min.x + m.peak * rect.width();
-        p.line_segment(
-            [
-                Pos2::new(x, rect.min.y - 1.0),
-                Pos2::new(x, rect.max.y + 1.0),
-            ],
-            Stroke::new(2.0, Color32::WHITE),
-        );
-    }
-}
-
 /// Stream loudness against what sounds right on Twitch and YouTube.
 fn loudness_verdict(lufs: f32) -> (String, Color32, &'static str) {
     if !lufs.is_finite() || lufs < -50.0 {
@@ -1602,112 +2218,298 @@ fn loudness_verdict(lufs: f32) -> (String, Color32, &'static str) {
     }
 }
 
+/// A vertical meter with a peak-hold tick.
+fn vmeter(p: &egui::Painter, rect: ERect, m: &MeterState) {
+    const SEGMENTS: usize = 36;
+    let gap = 1.5;
+    let h = (rect.height() - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32;
+    for i in 0..SEGMENTS {
+        let t = (i as f32 + 0.5) / SEGMENTS as f32;
+        let db = t * 60.0 - 60.0;
+        let color = if db > -3.0 {
+            theme::LIVE
+        } else if db > -12.0 {
+            theme::WARN
+        } else {
+            theme::GOOD
+        };
+        let color = if t <= m.level {
+            color
+        } else {
+            color.gamma_multiply(0.12)
+        };
+        let y = rect.max.y - (i as f32 + 1.0) * h - i as f32 * gap;
+        p.rect_filled(
+            ERect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(rect.width(), h)),
+            CornerRadius::same(1),
+            color,
+        );
+    }
+    if m.peak > 0.02 {
+        let y = rect.max.y - m.peak * rect.height();
+        p.line_segment(
+            [
+                Pos2::new(rect.min.x - 1.0, y),
+                Pos2::new(rect.max.x + 1.0, y),
+            ],
+            Stroke::new(2.0, Color32::WHITE),
+        );
+    }
+}
+
+/// A small on/off pill for a channel strip.
+fn pill(ui: &mut Ui, on: &mut bool, text: &str, color: Color32, tip: &str) {
+    let fg = if *on { color } else { theme::WEAK };
+    let bg = if *on {
+        color.gamma_multiply(0.18)
+    } else {
+        theme::BG
+    };
+    let b = egui::Button::new(egui::RichText::new(text).size(10.5).color(fg))
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(0.0, 18.0));
+    if ui.add(b).on_hover_text(tip).clicked() {
+        *on = !*on;
+    }
+}
+
+const VOICE_TIP: &str = "Studio voice chain: cuts rumble below 80 Hz, gates out background noise, \
+     and evens out your level with a gentle compressor. Right-click the channel for the gate level.";
+const DUCK_TIP: &str =
+    "Turn this down while you talk, and bring it back when you stop. Use it on music.";
+
 fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) {
     heading(ui, "Audio Mixer");
     let stats = engine.stats();
     let peaks = stats.audio_peaks;
     let master = stats.master;
-
-    // Master strip: what viewers actually hear, after the limiter.
-    egui::Frame::new()
-        .fill(theme::RAISED)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Stream output").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (text, color, tip) = loudness_verdict(master.loudness_lufs);
-                    theme::chip(ui, text, color, theme::CARD).on_hover_text(tip);
-                    if master.limiter_db < -0.5 {
-                        theme::chip(ui, format!("limit {:.0} dB", master.limiter_db), theme::WARN, theme::CARD)
-                            .on_hover_text("The limiter is catching peaks so the stream never crackles. Lots of this means something is too loud.");
-                    }
-                    if master.voice_active {
-                        theme::chip(ui, "voice", theme::CYAN, theme::CARD)
-                            .on_hover_text("Your mic is open. Sources set to Duck are turned down.");
-                    }
-                });
-            });
-            let m = st.meters.entry(MASTER).or_default();
-            m.update(db_to_meter(master.peak_db));
-            meter(ui, m, 10.0);
-        });
-    ui.add_space(4.0);
-
+    let strip_w = 88.0;
+    let master_w = 124.0;
+    let h = ui.available_height();
     let mut remove = None;
-    egui::ScrollArea::vertical()
-        .id_salt("mixer")
-        .max_height(ui.available_height() - 30.0)
-        .show(ui, |ui| {
-            for a in &mut project.audio {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&a.name).strong()).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").on_hover_text("Remove").clicked() {
-                            remove = Some(a.id);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let channels_w = (ui.available_width() - master_w - 8.0).max(strip_w);
+        ui.allocate_ui(Vec2::new(channels_w, h), |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("mixer")
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        for a in &mut project.audio {
+                            let peak = peaks.get(&a.id.0).copied().unwrap_or(f32::NEG_INFINITY);
+                            let m = st.meters.entry(a.id.0).or_default();
+                            m.update(if a.muted { 0.0 } else { db_to_meter(peak) });
+                            let m = *m;
+                            let frame = egui::Frame::new()
+                                .fill(theme::RAISED)
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(6));
+                            let r = frame.show(ui, |ui| {
+                                ui.set_width(strip_w - 12.0);
+                                ui.set_height(h - 12.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&a.name).strong().size(11.5),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&a.name);
+                                    let fader_h = (ui.available_height() - 52.0).max(40.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_space(6.0);
+                                        let (mr, _) = ui.allocate_exact_size(
+                                            Vec2::new(10.0, fader_h),
+                                            Sense::hover(),
+                                        );
+                                        vmeter(ui.painter(), mr, &m);
+                                        let mut db = if a.volume > 0.0 {
+                                            20.0 * a.volume.log10()
+                                        } else {
+                                            -60.0
+                                        };
+                                        ui.spacing_mut().slider_width = fader_h;
+                                        let s = egui::Slider::new(&mut db, -60.0..=6.0)
+                                            .vertical()
+                                            .show_value(false);
+                                        if ui
+                                            .add(s)
+                                            .on_hover_text("Volume. Double-click the number below to reset.")
+                                            .changed()
+                                        {
+                                            a.volume = if db <= -60.0 {
+                                                0.0
+                                            } else {
+                                                10f32.powf(db / 20.0)
+                                            };
+                                        }
+                                    });
+                                    let db = if a.volume > 0.0 {
+                                        20.0 * a.volume.log10()
+                                    } else {
+                                        f32::NEG_INFINITY
+                                    };
+                                    let text = if db.is_finite() {
+                                        format!("{db:.0} dB")
+                                    } else {
+                                        "off".into()
+                                    };
+                                    if ui
+                                        .add(egui::Label::new(egui::RichText::new(text).size(11.0)).sense(Sense::click()))
+                                        .double_clicked()
+                                    {
+                                        a.volume = 1.0;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let mic = matches!(a.kind, AudioSourceKind::Microphone { .. });
+                                        if mic {
+                                            pill(ui, &mut a.voice_fx, "Voice", theme::CYAN, VOICE_TIP);
+                                        } else {
+                                            pill(ui, &mut a.duck, "Duck", theme::ACCENT_HOVER, DUCK_TIP);
+                                        }
+                                        pill(ui, &mut a.muted, "Mute", theme::LIVE, "Mute this source");
+                                    });
+                                });
+                            });
+                            r.response.context_menu(|ui| {
+                                ui.label(egui::RichText::new(&a.name).strong());
+                                ui.separator();
+                                ui.checkbox(&mut a.voice_fx, "Voice chain").on_hover_text(VOICE_TIP);
+                                if a.voice_fx {
+                                    ui.add(
+                                        egui::Slider::new(&mut a.gate_db, -70.0..=-20.0)
+                                            .text("noise gate")
+                                            .suffix(" dB")
+                                            .step_by(1.0),
+                                    )
+                                    .on_hover_text(
+                                        "Sound quieter than this is turned down. Raise it if keyboard or fan \
+                                         noise gets through; lower it if your quiet words get cut.",
+                                    );
+                                }
+                                ui.checkbox(&mut a.duck, "Duck under my voice").on_hover_text(DUCK_TIP);
+                                ui.separator();
+                                if ui.button("Remove").clicked() {
+                                    remove = Some(a.id);
+                                    ui.close();
+                                }
+                            });
                         }
-                        let label = if a.muted { "Muted" } else { "Mute" };
-                        ui.toggle_value(&mut a.muted, label);
-                        ui.toggle_value(&mut a.duck, "Duck").on_hover_text(
-                            "Turn this down while you talk, and bring it back when you stop. Use it on music.",
-                        );
-                        ui.toggle_value(&mut a.voice_fx, "Voice").on_hover_text(
-                            "Studio voice chain: cuts rumble below 80 Hz, gates out background noise, \
-                             and evens out your level with a gentle compressor.",
-                        );
+                        add_audio_strip(ui, st, Vec2::new(44.0, h - 2.0));
                     });
                 });
-                let peak = peaks.get(&a.id.0).copied().unwrap_or(f32::NEG_INFINITY);
-                let m = st.meters.entry(a.id.0).or_default();
-                m.update(if a.muted { 0.0 } else { db_to_meter(peak) });
-                meter(ui, m, 8.0);
-                let mut db = if a.volume > 0.0 {
-                    20.0 * a.volume.log10()
-                } else {
-                    -60.0
-                };
-                if ui
-                    .add(
-                        egui::Slider::new(&mut db, -60.0..=6.0)
-                            .suffix(" dB")
-                            .show_value(true),
-                    )
-                    .changed()
-                {
-                    a.volume = if db <= -60.0 {
-                        0.0
-                    } else {
-                        10f32.powf(db / 20.0)
-                    };
-                }
-                if a.voice_fx {
-                    ui.add(
-                        egui::Slider::new(&mut a.gate_db, -70.0..=-20.0)
-                            .text("noise gate")
-                            .suffix(" dB")
-                            .step_by(1.0),
-                    )
-                    .on_hover_text(
-                        "Sound quieter than this is turned down. Raise it if keyboard or fan noise \
-                         gets through; lower it if your quiet words get cut.",
-                    );
-                }
-                ui.add_space(4.0);
-            }
         });
+
+        // Master strip: what viewers actually hear, after the limiter.
+        let frame = egui::Frame::new()
+            .fill(theme::RAISED)
+            .stroke(Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(egui::Margin::same(6));
+        frame.show(ui, |ui| {
+            ui.set_width(master_w - 12.0);
+            ui.set_height(h - 12.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(egui::RichText::new("STREAM OUT").strong().size(11.0));
+                let (text, color, tip) = loudness_verdict(master.loudness_lufs);
+                let big = if master.loudness_lufs.is_finite() && master.loudness_lufs > -50.0 {
+                    format!("{:.0}", master.loudness_lufs)
+                } else {
+                    "--".into()
+                };
+                ui.label(egui::RichText::new(big).size(26.0).strong().color(color))
+                    .on_hover_text(tip);
+                ui.label(egui::RichText::new(format!("LUFS · {}", short_verdict(&text, master.loudness_lufs))).size(10.5).color(theme::WEAK))
+                    .on_hover_text(tip);
+                let mh = (ui.available_height() - 22.0).max(30.0);
+                let (mr, _) = ui.allocate_exact_size(Vec2::new(14.0, mh), Sense::hover());
+                let m = st.meters.entry(MASTER).or_default();
+                m.update(db_to_meter(master.peak_db));
+                vmeter(ui.painter(), mr, m);
+                let lim = if master.limiter_db < -0.5 {
+                    egui::RichText::new(format!("limiting {:.0} dB", master.limiter_db)).color(theme::WARN)
+                } else {
+                    egui::RichText::new("limiter ready").color(theme::WEAK)
+                };
+                ui.label(lim.size(10.0)).on_hover_text(
+                    "The limiter catches peaks at -1 dB so the stream never crackles. If it's busy all the time, something is too loud.",
+                );
+            });
+        });
+    });
     if let Some(id) = remove {
         project.remove_audio(id);
         st.meters.remove(&id.0);
     }
-    ui.menu_button("+ Add audio", |ui| {
+    if let Some((name, kind)) = st.add_audio.take() {
+        project.add_audio(&name, kind);
+    }
+}
+
+fn short_verdict(text: &str, lufs: f32) -> &'static str {
+    if text == "silent" {
+        "silent"
+    } else if lufs > -9.0 {
+        "too loud"
+    } else if lufs > -12.0 {
+        "hot"
+    } else if lufs >= -18.0 {
+        "sweet spot"
+    } else {
+        "quiet"
+    }
+}
+
+/// The "+" at the end of the channel strips: pick a microphone or output to add.
+fn add_audio_strip(ui: &mut Ui, st: &mut UiState, size: Vec2) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let stroke = if response.hovered() {
+        Stroke::new(1.0, theme::ACCENT)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    p.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        egui::FontId::proportional(24.0),
+        theme::WEAK,
+    );
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Add a microphone or desktop audio");
+    egui::Popup::menu(&response).show(|ui| {
         let mut add = |ui: &mut Ui, name: String, kind: AudioSourceKind| {
             if ui.button(&name).clicked() {
-                project.add_audio(&name, kind);
+                st.add_audio = Some((name, kind));
                 ui.close();
             }
         };
+        ui.label("Microphones");
+        add(
+            ui,
+            "Mic".into(),
+            AudioSourceKind::Microphone { device_id: None },
+        );
+        for d in devices::microphones().unwrap_or_default() {
+            add(
+                ui,
+                d.name.clone(),
+                AudioSourceKind::Microphone {
+                    device_id: Some(d.id),
+                },
+            );
+        }
+        ui.separator();
         ui.label("Desktop audio");
         add(
             ui,
@@ -1723,133 +2525,12 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                 },
             );
         }
-        ui.separator();
-        ui.label("Microphones");
-        add(
-            ui,
-            "Default Mic".into(),
-            AudioSourceKind::Microphone { device_id: None },
-        );
-        for d in devices::microphones().unwrap_or_default() {
-            add(
-                ui,
-                d.name.clone(),
-                AudioSourceKind::Microphone {
-                    device_id: Some(d.id),
-                },
-            );
-        }
     });
 }
 
 fn elapsed(since: Option<Instant>) -> String {
     let s = since.map_or(0, |t| t.elapsed().as_secs());
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
-fn controls(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut Engine) {
-    heading(ui, "Go live");
-    let big = Vec2::new(ui.available_width(), 44.0);
-    let wide = Vec2::new(ui.available_width(), 30.0);
-
-    let streaming = engine.streaming_status();
-    match &streaming {
-        None if st.countdown.is_some() => {
-            if ui
-                .add_sized(big, theme::primary("Cancel countdown", theme::RAISED))
-                .clicked()
-            {
-                st.countdown = None;
-            }
-            ui.weak("Going live in a moment...");
-        }
-        None => {
-            if ui
-                .add_sized(big, theme::primary("Go Live", theme::ACCENT))
-                .on_hover_text("Start streaming after a 3 second countdown")
-                .clicked()
-            {
-                if project.settings.stream.key.trim().is_empty() {
-                    // No key yet: ask for one instead of failing quietly.
-                    st.show_connect = true;
-                } else {
-                    st.stream_error = None;
-                    st.countdown = Some(Instant::now());
-                }
-            }
-            if let Some(err) = &st.stream_error {
-                ui.colored_label(Color32::LIGHT_RED, format!("Can't stream: {err}"));
-            } else if project.settings.stream.key.trim().is_empty() {
-                ui.weak("Not connected yet. Go Live walks you through it.");
-            } else {
-                ui.weak("Stream key saved. You're ready.");
-            }
-        }
-        Some(s) => {
-            let (label, fill) = match &s.state {
-                OutputState::Starting => {
-                    ("Connecting... click to cancel".to_string(), theme::RAISED)
-                }
-                OutputState::Running => (
-                    format!("End Stream  {}", elapsed(st.streaming_started)),
-                    theme::LIVE,
-                ),
-                OutputState::Failed(_) | OutputState::Stopped => {
-                    ("Stream ended, click to reset".to_string(), theme::RAISED)
-                }
-            };
-            if ui.add_sized(big, theme::primary(&label, fill)).clicked() {
-                engine.stop_streaming();
-                st.streaming_started = None;
-            }
-            if let OutputState::Failed(e) = &s.state {
-                ui.colored_label(Color32::LIGHT_RED, e);
-            } else if s.dropped_packets > 0 {
-                ui.label(format!(
-                    "{} packets dropped (network too slow)",
-                    s.dropped_packets
-                ));
-            }
-        }
-    }
-
-    match engine.recording_status() {
-        None => {
-            if ui
-                .add_sized(wide, egui::Button::new("Start Recording"))
-                .clicked()
-            {
-                match engine.start_recording(project) {
-                    Ok(path) => {
-                        st.recording_started = Some(Instant::now());
-                        st.say(format!("Recording to {}", path.display()));
-                    }
-                    Err(e) => st.say(format!("Can't record: {e}")),
-                }
-            }
-        }
-        Some((s, _path)) => {
-            let label = format!(
-                "Stop Recording  {}  ({} MB)",
-                elapsed(st.recording_started),
-                s.bytes / (1024 * 1024)
-            );
-            if ui
-                .add_sized(
-                    wide,
-                    egui::Button::new(label).fill(theme::LIVE.gamma_multiply(0.55)),
-                )
-                .clicked()
-            {
-                engine.stop_recording();
-                st.recording_started = None;
-                st.say("Recording saved");
-            }
-            if let OutputState::Failed(e) = &s.state {
-                ui.colored_label(Color32::LIGHT_RED, e);
-            }
-        }
-    }
 }
 
 fn settings(ui: &mut Ui, st: &mut UiState, project: &mut Project, live: bool) {
@@ -2058,7 +2739,11 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut En
                 .map(|i| i.rect)
                 .collect();
             // Snap distance: about 8 screen pixels, whatever the preview size.
-            let threshold = if no_snap { -1.0 } else { 8.0 / scale };
+            let threshold = if no_snap || st.no_snap {
+                -1.0
+            } else {
+                8.0 / scale
+            };
             let (new_rect, guides) = match mode {
                 Drag::Move => {
                     let raw = Rect::new(origin.x + moved.x, origin.y + moved.y, origin.w, origin.h);
