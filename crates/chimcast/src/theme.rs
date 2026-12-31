@@ -86,15 +86,6 @@ fn style(s: &mut egui::Style) {
     w.open.corner_radius = r;
 }
 
-/// A rounded card for one dock column.
-pub fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(RADIUS))
-        .inner_margin(Margin::same(10))
-}
-
 /// A small rounded label, e.g. a status-bar stat or a source type.
 pub fn chip(
     ui: &mut egui::Ui,
