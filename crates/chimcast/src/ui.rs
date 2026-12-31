@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use chimcast_core::snap::{self, Guide};
 use chimcast_core::{
     AudioSourceKind, Id, Project, Rect, VideoSourceKind, AUDIO_BITRATES_KBPS, STREAM_PRESETS,
 };
@@ -107,13 +108,70 @@ pub struct UiState {
     pub update: Option<String>,
     /// "build 19", shown next to the logo.
     pub build: String,
+    /// GitHub repository the scene template art comes from.
+    pub repo: String,
     logo: Option<egui::TextureHandle>,
+    /// Meter ballistics per audio source (and `MASTER` for the output).
+    meters: std::collections::HashMap<u64, MeterState>,
+    /// Item rect when the drag started, and how far the pointer has moved.
+    drag_origin: Option<(Rect, Vec2)>,
+    /// Smart guides shown while dragging.
+    guides: Vec<Guide>,
+    /// Go Live countdown in progress.
+    countdown: Option<Instant>,
+    /// "You're live" celebration in progress.
+    celebrate: Option<Instant>,
+    was_running: bool,
+    /// A scene template download finished: (scene name, image path) or an error.
+    template: std::sync::Arc<std::sync::Mutex<Option<TemplateResult>>>,
+    template_busy: bool,
+}
+
+/// A downloaded scene template: (scene name, image path), or why it failed.
+type TemplateResult = Result<(String, std::path::PathBuf), String>;
+
+/// Meter key for the master output.
+const MASTER: u64 = u64::MAX;
+
+/// Level meter ballistics: instant rise, smooth fall, peak hold for 1.5 s.
+#[derive(Clone, Copy)]
+struct MeterState {
+    level: f32,
+    peak: f32,
+    peak_at: Instant,
+}
+
+impl MeterState {
+    fn update(&mut self, target: f32) {
+        // ~25 dB/s fall at 30 fps, like a PPM.
+        const FALL: f32 = 0.014;
+        self.level = if target > self.level {
+            target
+        } else {
+            (self.level - FALL).max(target)
+        };
+        if self.level >= self.peak || self.peak_at.elapsed() > Duration::from_millis(1500) {
+            self.peak = self.level;
+            self.peak_at = Instant::now();
+        }
+    }
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        Self {
+            level: 0.0,
+            peak: 0.0,
+            peak_at: Instant::now(),
+        }
+    }
 }
 
 impl UiState {
-    pub fn new(build: String) -> Self {
+    pub fn new(build: String, repo: String) -> Self {
         Self {
             build,
+            repo,
             ..Self::default()
         }
     }
@@ -168,7 +226,7 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
                 };
                 card(&mut cols[0], &mut |ui| scenes(ui, st, project));
                 card(&mut cols[1], &mut |ui| sources(ui, st, project, engine));
-                card(&mut cols[2], &mut |ui| mixer(ui, project, engine));
+                card(&mut cols[2], &mut |ui| mixer(ui, st, project, engine));
                 card(&mut cols[3], &mut |ui| controls(ui, st, project, engine));
             });
         });
@@ -189,7 +247,7 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
     }
     egui::CentralPanel::default_margins()
         .frame(egui::Frame::new().fill(theme::BG).inner_margin(8))
-        .show(ui, |ui| preview(ui, st, project));
+        .show(ui, |ui| preview(ui, st, project, engine));
 
     if st.show_token {
         token_dialog(ui.ctx(), st, project);
@@ -258,6 +316,10 @@ fn header(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
                 let t = ui.input(|i| i.time) as f32;
                 0.55 + 0.45 * (t * std::f32::consts::TAU).sin().abs()
             };
+            if engine.stats().master.voice_active {
+                theme::chip(ui, "ON MIC", theme::BG, theme::CYAN)
+                    .on_hover_text("Your voice chain hears you talking");
+            }
             if engine.recording_status().is_some() {
                 let a = pulse(ui);
                 theme::chip(
@@ -359,7 +421,93 @@ fn scenes(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
             project.remove_scene(id);
             st.selected = None;
         }
+        templates(ui, st, project);
     });
+}
+
+/// Ready-made scenes with Chimcast artwork: (scene name, file in assets/scenes).
+const TEMPLATES: &[(&str, &str)] = &[
+    ("Starting Soon", "starting-soon.jpg"),
+    ("Be Right Back", "be-right-back.jpg"),
+    ("Ending", "ending.jpg"),
+    ("Just Chatting", "just-chatting.jpg"),
+];
+
+/// "Templates" menu: downloads the artwork once (it isn't built into the
+/// exe, so Chimcast stays small) and adds a scene with it as the background.
+fn templates(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
+    let done = st.template.lock().unwrap().take();
+    match done {
+        Some(Ok((name, path))) => {
+            st.template_busy = false;
+            let (cw, ch) = project.canvas_size();
+            let scene = project.add_scene(name.as_str());
+            project.active_scene = scene;
+            if let Some(id) = project.add_item(scene, "Background", VideoSourceKind::Image { path })
+            {
+                if let Some(item) = project.active_mut().item_mut(id) {
+                    item.rect = Rect::new(0.0, 0.0, cw, ch);
+                }
+                // The background goes under anything added later.
+                st.selected = Some(id);
+            }
+            st.say(format!(
+                "Added the {name} scene. Add your webcam or alerts on top."
+            ));
+        }
+        Some(Err(e)) => {
+            st.template_busy = false;
+            st.say(format!("Couldn't get the template: {e}"));
+        }
+        None => {}
+    }
+    let label = if st.template_busy {
+        "Templates..."
+    } else {
+        "Templates"
+    };
+    ui.add_enabled_ui(!st.template_busy, |ui| {
+        ui.menu_button(label, |ui| {
+            ui.label(egui::RichText::new("Add a ready-made scene").weak());
+            for &(name, file) in TEMPLATES {
+                if ui.button(name).clicked() {
+                    ui.close();
+                    st.template_busy = true;
+                    let url = format!(
+                        "https://raw.githubusercontent.com/{}/main/assets/scenes/{file}",
+                        st.repo
+                    );
+                    let path = crate::logger::data_dir().join("scenes").join(file);
+                    let out = st.template.clone();
+                    let name = name.to_string();
+                    std::thread::spawn(move || {
+                        let result = fetch_template(&url, &path).map(|()| (name, path));
+                        *out.lock().unwrap() = Some(result);
+                    });
+                }
+            }
+        })
+        .response
+        .on_hover_text(
+            "Starting Soon, Be Right Back, Ending and Just Chatting scenes with matching art",
+        );
+    });
+}
+
+/// Downloads a template image unless it's already on disk.
+fn fetch_template(url: &str, path: &std::path::Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    let bytes = chimcast_win::http::get(url, "Chimcast", "image/*", 16 * 1024 * 1024)
+        .map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Write then rename, so a half-finished download is never used.
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn add_source(project: &mut Project, st: &mut UiState, name: String, kind: VideoSourceKind) {
@@ -1374,37 +1522,120 @@ fn db_to_meter(db: f32) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
-/// A segmented level meter: green, then yellow from -12 dB, red from -3 dB.
-fn meter(ui: &mut Ui, level: f32) {
-    const SEGMENTS: usize = 32;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+/// A segmented level meter: green, then yellow from -12 dB, red from -3 dB,
+/// with a peak-hold tick.
+fn meter(ui: &mut Ui, m: &MeterState, height: f32) {
+    const SEGMENTS: usize = 40;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let p = ui.painter();
-    let gap = 2.0;
+    let gap = 1.5;
     let w = (rect.width() - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32;
-    for i in 0..SEGMENTS {
-        let t = (i as f32 + 0.5) / SEGMENTS as f32;
+    let color_at = |t: f32| {
         let db = t * 60.0 - 60.0;
-        let color = if db > -3.0 {
+        if db > -3.0 {
             theme::LIVE
         } else if db > -12.0 {
             theme::WARN
         } else {
             theme::GOOD
-        };
-        let color = if t <= level {
-            color
+        }
+    };
+    for i in 0..SEGMENTS {
+        let t = (i as f32 + 0.5) / SEGMENTS as f32;
+        let color = if t <= m.level {
+            color_at(t)
         } else {
-            color.gamma_multiply(0.14)
+            color_at(t).gamma_multiply(0.12)
         };
         let x = rect.min.x + i as f32 * (w + gap);
         let seg = ERect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(w, rect.height()));
         p.rect_filled(seg, CornerRadius::same(1), color);
     }
+    if m.peak > 0.02 {
+        let x = rect.min.x + m.peak * rect.width();
+        p.line_segment(
+            [
+                Pos2::new(x, rect.min.y - 1.0),
+                Pos2::new(x, rect.max.y + 1.0),
+            ],
+            Stroke::new(2.0, Color32::WHITE),
+        );
+    }
 }
 
-fn mixer(ui: &mut Ui, project: &mut Project, engine: &Engine) {
+/// Stream loudness against what sounds right on Twitch and YouTube.
+fn loudness_verdict(lufs: f32) -> (String, Color32, &'static str) {
+    if !lufs.is_finite() || lufs < -50.0 {
+        return (
+            "silent".into(),
+            theme::WEAK,
+            "Nothing is reaching the stream yet.",
+        );
+    }
+    let text = format!("{lufs:.0} LUFS");
+    if lufs > -9.0 {
+        (
+            text,
+            theme::LIVE,
+            "Too loud: viewers will turn you down. Lower music or desktop audio.",
+        )
+    } else if lufs > -12.0 {
+        (
+            text,
+            theme::WARN,
+            "A bit hot. Fine for music, loud for talking.",
+        )
+    } else if lufs >= -18.0 {
+        (
+            text,
+            theme::GOOD,
+            "Sweet spot. Streaming sites play around -14 to -16 LUFS.",
+        )
+    } else if lufs >= -24.0 {
+        (text, theme::WARN, "A bit quiet. Raise your mic or music.")
+    } else {
+        (
+            text,
+            theme::WARN,
+            "Very quiet. Viewers will have to turn you up.",
+        )
+    }
+}
+
+fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) {
     heading(ui, "Audio Mixer");
-    let peaks = engine.stats().audio_peaks;
+    let stats = engine.stats();
+    let peaks = stats.audio_peaks;
+    let master = stats.master;
+
+    // Master strip: what viewers actually hear, after the limiter.
+    egui::Frame::new()
+        .fill(theme::RAISED)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Stream output").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (text, color, tip) = loudness_verdict(master.loudness_lufs);
+                    theme::chip(ui, text, color, theme::CARD).on_hover_text(tip);
+                    if master.limiter_db < -0.5 {
+                        theme::chip(ui, format!("limit {:.0} dB", master.limiter_db), theme::WARN, theme::CARD)
+                            .on_hover_text("The limiter is catching peaks so the stream never crackles. Lots of this means something is too loud.");
+                    }
+                    if master.voice_active {
+                        theme::chip(ui, "voice", theme::CYAN, theme::CARD)
+                            .on_hover_text("Your mic is open. Sources set to Duck are turned down.");
+                    }
+                });
+            });
+            let m = st.meters.entry(MASTER).or_default();
+            m.update(db_to_meter(master.peak_db));
+            meter(ui, m, 10.0);
+        });
+    ui.add_space(4.0);
+
     let mut remove = None;
     egui::ScrollArea::vertical()
         .id_salt("mixer")
@@ -1412,17 +1643,26 @@ fn mixer(ui: &mut Ui, project: &mut Project, engine: &Engine) {
         .show(ui, |ui| {
             for a in &mut project.audio {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&a.name).strong());
+                    ui.add(egui::Label::new(egui::RichText::new(&a.name).strong()).truncate());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("x").on_hover_text("Remove").clicked() {
                             remove = Some(a.id);
                         }
                         let label = if a.muted { "Muted" } else { "Mute" };
                         ui.toggle_value(&mut a.muted, label);
+                        ui.toggle_value(&mut a.duck, "Duck").on_hover_text(
+                            "Turn this down while you talk, and bring it back when you stop. Use it on music.",
+                        );
+                        ui.toggle_value(&mut a.voice_fx, "Voice").on_hover_text(
+                            "Studio voice chain: cuts rumble below 80 Hz, gates out background noise, \
+                             and evens out your level with a gentle compressor.",
+                        );
                     });
                 });
                 let peak = peaks.get(&a.id.0).copied().unwrap_or(f32::NEG_INFINITY);
-                meter(ui, if a.muted { 0.0 } else { db_to_meter(peak) });
+                let m = st.meters.entry(a.id.0).or_default();
+                m.update(if a.muted { 0.0 } else { db_to_meter(peak) });
+                meter(ui, m, 8.0);
                 let mut db = if a.volume > 0.0 {
                     20.0 * a.volume.log10()
                 } else {
@@ -1442,11 +1682,24 @@ fn mixer(ui: &mut Ui, project: &mut Project, engine: &Engine) {
                         10f32.powf(db / 20.0)
                     };
                 }
+                if a.voice_fx {
+                    ui.add(
+                        egui::Slider::new(&mut a.gate_db, -70.0..=-20.0)
+                            .text("noise gate")
+                            .suffix(" dB")
+                            .step_by(1.0),
+                    )
+                    .on_hover_text(
+                        "Sound quieter than this is turned down. Raise it if keyboard or fan noise \
+                         gets through; lower it if your quiet words get cut.",
+                    );
+                }
                 ui.add_space(4.0);
             }
         });
     if let Some(id) = remove {
         project.remove_audio(id);
+        st.meters.remove(&id.0);
     }
     ui.menu_button("+ Add audio", |ui| {
         let mut add = |ui: &mut Ui, name: String, kind: AudioSourceKind| {
@@ -1501,17 +1754,27 @@ fn controls(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
 
     let streaming = engine.streaming_status();
     match &streaming {
+        None if st.countdown.is_some() => {
+            if ui
+                .add_sized(big, theme::primary("Cancel countdown", theme::RAISED))
+                .clicked()
+            {
+                st.countdown = None;
+            }
+            ui.weak("Going live in a moment...");
+        }
         None => {
             if ui
                 .add_sized(big, theme::primary("Go Live", theme::ACCENT))
-                .on_hover_text("Start streaming")
+                .on_hover_text("Start streaming after a 3 second countdown")
                 .clicked()
             {
                 if project.settings.stream.key.trim().is_empty() {
                     // No key yet: ask for one instead of failing quietly.
                     st.show_connect = true;
                 } else {
-                    go_live(st, project, engine);
+                    st.stream_error = None;
+                    st.countdown = Some(Instant::now());
                 }
             }
             if let Some(err) = &st.stream_error {
@@ -1725,7 +1988,7 @@ fn settings(ui: &mut Ui, st: &mut UiState, project: &mut Project, live: bool) {
 }
 
 /// Canvas preview with click-to-select, drag-to-move and corner-drag-to-resize.
-fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
+fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut Engine) {
     let (cw, ch) = project.canvas_size();
     let avail = ui.available_rect_before_wrap();
     ui.painter().rect_filled(
@@ -1762,7 +2025,7 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
     let to_canvas = |p: Pos2| ((p.x - rect.min.x) / scale, (p.y - rect.min.y) / scale);
     const HANDLE: f32 = 8.0;
 
-    if response.drag_started() || response.clicked() {
+    if response.drag_started() || response.clicked() || response.secondary_clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             let on_handle = st
                 .selected
@@ -1775,34 +2038,68 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
                 st.selected = project.active().hit_test(x, y);
                 st.drag = st.selected.map(|_| Drag::Move);
             }
+            st.drag_origin = st
+                .selected
+                .and_then(|id| project.active().item(id))
+                .map(|item| (item.rect, Vec2::ZERO));
         }
     }
     if response.dragged() {
-        if let (Some(id), Some(mode)) = (st.selected, st.drag) {
-            let delta = response.drag_delta() / scale;
-            let free = ui.input(|i| i.modifiers.shift);
-            if let Some(item) = project.active_mut().item_mut(id) {
-                match mode {
-                    Drag::Move => {
-                        item.rect.x += delta.x;
-                        item.rect.y += delta.y;
-                    }
-                    Drag::Resize => {
-                        let aspect = item.rect.w / item.rect.h.max(1.0);
-                        item.rect.w = (item.rect.w + delta.x).max(16.0);
-                        item.rect.h = if free {
-                            (item.rect.h + delta.y).max(16.0)
-                        } else {
-                            item.rect.w / aspect
-                        };
-                    }
+        if let (Some(id), Some(mode), Some((origin, moved))) =
+            (st.selected, st.drag, st.drag_origin.as_mut())
+        {
+            *moved += response.drag_delta() / scale;
+            let (free, no_snap) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
+            let others: Vec<Rect> = project
+                .active()
+                .items
+                .iter()
+                .filter(|i| i.visible && i.id != id)
+                .map(|i| i.rect)
+                .collect();
+            // Snap distance: about 8 screen pixels, whatever the preview size.
+            let threshold = if no_snap { -1.0 } else { 8.0 / scale };
+            let (new_rect, guides) = match mode {
+                Drag::Move => {
+                    let raw = Rect::new(origin.x + moved.x, origin.y + moved.y, origin.w, origin.h);
+                    snap::snap_move(raw, &others, (cw, ch), threshold)
                 }
+                Drag::Resize => {
+                    let w = (origin.w + moved.x).max(16.0);
+                    let h = if free {
+                        (origin.h + moved.y).max(16.0)
+                    } else {
+                        w * origin.h / origin.w.max(1.0)
+                    };
+                    let raw = Rect::new(origin.x, origin.y, w, h);
+                    snap::snap_resize(raw, &others, (cw, ch), threshold, !free)
+                }
+            };
+            st.guides = guides;
+            if let Some(item) = project.active_mut().item_mut(id) {
+                item.rect = new_rect;
             }
         }
     }
     if response.drag_stopped() {
         st.drag = None;
+        st.drag_origin = None;
+        st.guides.clear();
     }
+    for g in &st.guides {
+        let stroke = Stroke::new(1.0, theme::ACCENT_HOVER);
+        match *g {
+            Guide::X(x) => {
+                let x = rect.min.x + x * scale;
+                painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], stroke);
+            }
+            Guide::Y(y) => {
+                let y = rect.min.y + y * scale;
+                painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], stroke);
+            }
+        }
+    }
+    preview_menu(&response, st, project, engine);
 
     if let Some(item) = st.selected.and_then(|id| project.active().item(id)) {
         let r = to_screen(&item.rect);
@@ -1813,5 +2110,209 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
             CornerRadius::ZERO,
             theme::CYAN,
         );
+        if st.drag.is_some() {
+            // Live numbers while dragging, so placing a webcam in a frame is exact.
+            let text = format!(
+                "x {:.0}  y {:.0}  ·  {:.0} × {:.0}",
+                item.rect.x, item.rect.y, item.rect.w, item.rect.h
+            );
+            let galley =
+                painter.layout_no_wrap(text, egui::FontId::monospace(12.0), Color32::WHITE);
+            let at = Pos2::new(
+                r.min.x,
+                (r.min.y - galley.size().y - 6.0).max(rect.min.y + 2.0),
+            );
+            let bg = ERect::from_min_size(at, galley.size()).expand2(Vec2::new(6.0, 3.0));
+            painter.rect_filled(bg, CornerRadius::same(4), theme::BG.gamma_multiply(0.85));
+            painter.galley(at, galley, Color32::WHITE);
+        }
+    }
+    go_live_overlay(ui, &painter, rect, st, project, engine);
+}
+
+/// Right-click on the preview: layer order and placement for the source under the pointer.
+fn preview_menu(
+    response: &egui::Response,
+    st: &mut UiState,
+    project: &mut Project,
+    engine: &Engine,
+) {
+    let Some(id) = st.selected else {
+        return;
+    };
+    let (cw, ch) = project.canvas_size();
+    response.context_menu(|ui| {
+        let Some(name) = project.active().item(id).map(|i| i.name.clone()) else {
+            ui.close();
+            return;
+        };
+        ui.label(egui::RichText::new(name).strong());
+        ui.separator();
+        let scene = project.active_mut();
+        if ui.button("Bring to front").clicked() {
+            scene.to_front(id);
+            ui.close();
+        }
+        if ui.button("Send to back").clicked() {
+            scene.to_back(id);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Center on canvas").clicked() {
+            if let Some(item) = scene.item_mut(id) {
+                item.rect.x = (cw - item.rect.w) / 2.0;
+                item.rect.y = (ch - item.rect.h) / 2.0;
+            }
+            ui.close();
+        }
+        if ui.button("Fit to canvas").clicked() {
+            let aspect = engine
+                .source_size(id)
+                .map(|(w, h)| w as f32 / h as f32)
+                .unwrap_or(cw / ch);
+            if let Some(item) = scene.item_mut(id) {
+                item.rect = Rect::new(0.0, 0.0, cw, ch).fit_aspect(aspect);
+            }
+            ui.close();
+        }
+        if ui.button("Stretch to canvas").clicked() {
+            if let Some(item) = scene.item_mut(id) {
+                item.rect = Rect::new(0.0, 0.0, cw, ch);
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Hide").clicked() {
+            if let Some(item) = scene.item_mut(id) {
+                item.visible = false;
+            }
+            ui.close();
+        }
+        if ui.button("Remove").clicked() {
+            let scene_id = project.active_scene;
+            project.remove_item(scene_id, id);
+            st.selected = None;
+            ui.close();
+        }
+    });
+}
+
+/// Seconds the Go Live countdown runs before the stream starts.
+const COUNTDOWN_SECS: f32 = 3.0;
+/// How long the "You're live" burst plays.
+const CELEBRATE_SECS: f32 = 2.2;
+
+/// Countdown before going live (so you can get ready, or cancel), then a
+/// short burst once the stream is really on air.
+fn go_live_overlay(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    rect: ERect,
+    st: &mut UiState,
+    project: &Project,
+    engine: &mut Engine,
+) {
+    let ease_out = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    if let Some(start) = st.countdown {
+        let t = start.elapsed().as_secs_f32();
+        if t >= COUNTDOWN_SECS {
+            st.countdown = None;
+            go_live(st, project, engine);
+        } else {
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(140));
+            let n = (COUNTDOWN_SECS - t).ceil() as i32;
+            let frac = t.fract();
+            // Each number pops in big and settles, then fades out at the end of its second.
+            let size = 140.0 * (1.35 - 0.35 * ease_out(frac * 3.0));
+            let alpha = 1.0 - (frac - 0.7).max(0.0) / 0.3;
+            let c = rect.center();
+            let ring = rect.height() * 0.22;
+            // Ring that drains as the second passes.
+            let steps = 64;
+            let sweep = (1.0 - frac) * std::f32::consts::TAU;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + sweep * i as f32 / steps as f32;
+                    c + Vec2::angled(a) * ring
+                })
+                .collect();
+            painter.circle_stroke(c, ring, Stroke::new(3.0, Color32::from_white_alpha(25)));
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(5.0, theme::ACCENT_HOVER),
+            ));
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                n.to_string(),
+                egui::FontId::proportional(size.min(rect.height() * 0.4)),
+                Color32::WHITE.gamma_multiply(alpha),
+            );
+            painter.text(
+                c + Vec2::new(0.0, ring + 28.0),
+                egui::Align2::CENTER_CENTER,
+                "Going live. Press Cancel countdown to stop.",
+                egui::FontId::proportional(15.0),
+                theme::TEXT,
+            );
+        }
+    }
+
+    // Start the burst the first time the stream is actually running.
+    let running = engine
+        .streaming_status()
+        .is_some_and(|s| s.state == OutputState::Running);
+    if running && !st.was_running {
+        st.celebrate = Some(Instant::now());
+    }
+    st.was_running = running;
+    if let Some(start) = st.celebrate {
+        let t = start.elapsed().as_secs_f32();
+        if t > CELEBRATE_SECS {
+            st.celebrate = None;
+            return;
+        }
+        let c = rect.center();
+        let fade = 1.0 - (t / CELEBRATE_SECS).powi(2);
+        // Two shock rings.
+        for (delay, color) in [(0.0, theme::LIVE), (0.18, theme::ACCENT_HOVER)] {
+            let k = ease_out((t - delay) / 0.9);
+            if k > 0.0 {
+                let r = k * rect.width() * 0.45;
+                painter.circle_stroke(
+                    c,
+                    r,
+                    Stroke::new(6.0 * (1.0 - k) + 1.0, color.gamma_multiply(fade)),
+                );
+            }
+        }
+        // Sparks on fixed angles: the same burst every time, nothing random.
+        let k = ease_out(t / 1.2);
+        for i in 0..28 {
+            let a = i as f32 * 2.399_963; // golden angle spreads them evenly
+            let speed = 0.55 + 0.45 * ((i * 7 % 11) as f32 / 10.0);
+            let d = k * speed * rect.height() * 0.5;
+            let p = c + Vec2::angled(a) * d + Vec2::new(0.0, 40.0 * t * t);
+            let color = [theme::LIVE, theme::ACCENT_HOVER, theme::CYAN, theme::WARN][i % 4];
+            painter.circle_filled(p, 3.0 * fade + 0.5, color.gamma_multiply(fade));
+        }
+        // Banner pops in with a little overshoot, holds, then fades.
+        let x = (t / 0.35).clamp(0.0, 1.0);
+        let pop = 1.0 + 0.25 * (x * std::f32::consts::PI).sin();
+        let scale = (ease_out(t / 0.25) * pop).max(0.01);
+        let banner = ERect::from_center_size(c, Vec2::new(260.0, 64.0) * scale);
+        painter.rect_filled(
+            banner,
+            CornerRadius::same(12),
+            theme::LIVE.gamma_multiply(0.92 * fade),
+        );
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            "YOU'RE LIVE",
+            egui::FontId::proportional(30.0 * scale),
+            Color32::WHITE.gamma_multiply(fade),
+        );
+        ui.ctx().request_repaint();
     }
 }

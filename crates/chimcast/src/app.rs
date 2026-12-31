@@ -152,7 +152,10 @@ impl App {
             painter,
             engine,
             device,
-            ui: UiState::new(BUILD.map_or("dev".into(), |b| format!("build {b}"))),
+            ui: UiState::new(
+                BUILD.map_or("dev".into(), |b| format!("build {b}")),
+                UPDATE_REPO.into(),
+            ),
         })
     }
 
