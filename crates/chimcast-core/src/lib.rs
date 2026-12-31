@@ -4,6 +4,8 @@
 //! audio sources and output settings. The Windows engine reads a [`Project`]
 //! and turns it into capture sessions, a compositor pass and encoders.
 
+pub mod snap;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -141,6 +143,30 @@ impl Scene {
         }
     }
 
+    /// Puts an item on top of every other.
+    pub fn to_front(&mut self, id: Id) -> bool {
+        match self.items.iter().position(|i| i.id == id) {
+            Some(pos) if pos + 1 < self.items.len() => {
+                let item = self.items.remove(pos);
+                self.items.push(item);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Puts an item under every other.
+    pub fn to_back(&mut self, id: Id) -> bool {
+        match self.items.iter().position(|i| i.id == id) {
+            Some(pos) if pos > 0 => {
+                let item = self.items.remove(pos);
+                self.items.insert(0, item);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Moves an item one step down (towards the bottom of the stack). Returns false if it can't move.
     pub fn lower(&mut self, id: Id) -> bool {
         match self.items.iter().position(|i| i.id == id) {
@@ -170,6 +196,19 @@ pub struct AudioSource {
     /// Linear gain, 0.0 ..= 2.0.
     pub volume: f32,
     pub muted: bool,
+    /// Voice chain: low-cut, noise gate and compressor (for microphones).
+    #[serde(default)]
+    pub voice_fx: bool,
+    /// Noise gate threshold for the voice chain, dBFS.
+    #[serde(default = "default_gate_db")]
+    pub gate_db: f32,
+    /// Duck this source while a voice-processed mic is talking (music beds).
+    #[serde(default)]
+    pub duck: bool,
+}
+
+fn default_gate_db() -> f32 {
+    -45.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -404,9 +443,13 @@ impl Project {
         self.audio.push(AudioSource {
             id,
             name: name.to_string(),
+            // Microphones get the voice chain from the start; it's what people want.
+            voice_fx: matches!(kind, AudioSourceKind::Microphone { .. }),
             kind,
             volume: 1.0,
             muted: false,
+            gate_db: default_gate_db(),
+            duck: false,
         });
         id
     }

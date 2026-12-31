@@ -146,6 +146,8 @@ pub struct EngineStats {
     pub working_set: u64,
     /// Peak level per audio source, dBFS.
     pub audio_peaks: HashMap<u64, f32>,
+    /// Master bus: output peak, loudness, limiter, voice activity.
+    pub master: audio::MasterLevels,
     pub last_error: Option<String>,
 }
 
@@ -337,11 +339,9 @@ impl Engine {
                     }
                 }
             }
-            self.shared
-                .mixer
-                .lock()
-                .unwrap()
-                .set_gain(a.id.0, if a.muted { 0.0 } else { a.volume });
+            let mut mixer = self.shared.mixer.lock().unwrap();
+            mixer.set_gain(a.id.0, if a.muted { 0.0 } else { a.volume });
+            mixer.set_effects(a.id.0, a.voice_fx.then_some(a.gate_db), a.duck);
         }
     }
 
@@ -738,8 +738,13 @@ fn audio_loop(shared: &Shared) {
         }
         if last_peaks.elapsed() >= Duration::from_millis(50) {
             last_peaks = Instant::now();
-            let peaks = shared.mixer.lock().unwrap().take_peaks();
-            shared.stats.lock().unwrap().audio_peaks = peaks.into_iter().collect();
+            let (peaks, master) = {
+                let mut m = shared.mixer.lock().unwrap();
+                (m.take_peaks(), m.take_master())
+            };
+            let mut stats = shared.stats.lock().unwrap();
+            stats.audio_peaks = peaks.into_iter().collect();
+            stats.master = master;
         }
     }
 }
