@@ -240,28 +240,44 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
         .resizable(true)
         .default_size(300.0)
         .min_size(220.0)
+        .max_size(520.0)
         .frame(egui::Frame::new().fill(theme::BG).inner_margin(8))
         .show(ui, |ui| {
-            let w = ui.available_width();
-            let h = ui.available_height();
+            // Lay the three cards out in fixed rects that never feed back into
+            // the panel's size (content that grew the panel made it creep up
+            // every frame until it filled the window).
+            let full = ui.available_rect_before_wrap();
             let gap = 8.0;
+            let w = full.width() - 2.0 * gap;
             // Scenes and sources a little narrower than the mixer.
-            let widths = [w * 0.31, w * 0.29, w * 0.40 - 2.0 * gap];
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                let card = |ui: &mut Ui, width: f32, body: &mut dyn FnMut(&mut Ui)| {
-                    ui.allocate_ui(Vec2::new(width, h), |ui| {
-                        theme::card().show(ui, |ui| {
-                            ui.set_width(width - 22.0);
-                            ui.set_height(h - 22.0);
-                            body(ui);
-                        });
-                    });
-                };
-                card(ui, widths[0], &mut |ui| scenes(ui, st, project));
-                card(ui, widths[1], &mut |ui| sources(ui, st, project, engine));
-                card(ui, widths[2], &mut |ui| mixer(ui, st, project, engine));
-            });
+            let widths = [w * 0.31, w * 0.29, w * 0.40];
+            let mut x = full.min.x;
+            for (i, width) in widths.into_iter().enumerate() {
+                let rect =
+                    ERect::from_min_size(Pos2::new(x, full.min.y), Vec2::new(width, full.height()));
+                x += width + gap;
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(theme::RADIUS),
+                    theme::CARD,
+                    Stroke::new(1.0, theme::BORDER),
+                    StrokeKind::Inside,
+                );
+                let inner = rect.shrink(10.0);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("dock-card", i))
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(inner.expand(2.0).intersect(ui.clip_rect()));
+                match i {
+                    0 => scenes(&mut child, st, project),
+                    1 => sources(&mut child, st, project, engine),
+                    _ => mixer(&mut child, st, project, engine),
+                }
+            }
+            ui.allocate_rect(full, Sense::hover());
         });
     egui::CentralPanel::default_margins()
         .frame(
@@ -2309,7 +2325,7 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                                 .inner_margin(egui::Margin::same(6));
                             let r = frame.show(ui, |ui| {
                                 ui.set_width(strip_w - 12.0);
-                                ui.set_height(h - 12.0);
+                                ui.set_height(h - 22.0);
                                 ui.vertical_centered(|ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     ui.add(
@@ -2414,7 +2430,7 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
             .inner_margin(egui::Margin::same(6));
         frame.show(ui, |ui| {
             ui.set_width(master_w - 12.0);
-            ui.set_height(h - 12.0);
+            ui.set_height(h - 22.0);
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(egui::RichText::new("STREAM OUT").strong().size(11.0));
