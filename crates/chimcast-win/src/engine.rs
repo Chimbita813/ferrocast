@@ -29,6 +29,7 @@ use crate::capture::{Frame, FrameSlot, ScreenCapture};
 use crate::compositor::{Compositor, DrawItem, Fill};
 use crate::d3d::Device;
 use crate::h264_encoder::{EncoderMsg, H264Encoder, VideoEncoderSettings};
+use crate::monitor::{MonitorConfig, MonitorOutput, MonitorStatus};
 use crate::nv12::Nv12Converter;
 use crate::wasapi::{AudioCapture, Direction};
 use crate::{devices, image, mf, sysinfo, webcam, Result};
@@ -148,6 +149,8 @@ pub struct EngineStats {
     pub audio_peaks: HashMap<u64, f32>,
     /// Master bus: output peak, loudness, limiter, voice activity.
     pub master: audio::MasterLevels,
+    /// Monitor output state; `None` while monitoring is off.
+    pub monitor: Option<MonitorStatus>,
     pub last_error: Option<String>,
 }
 
@@ -185,6 +188,8 @@ struct Shared {
     encoder_input: Mutex<Option<SyncSender<EncoderMsg>>>,
     /// Audio encoder + packet route; `None` while not encoding.
     audio_encoder: Mutex<Option<AudioRoute>>,
+    /// Local monitor output; `None` while monitoring is off.
+    monitor: Mutex<Option<MonitorOutput>>,
     stats: Mutex<EngineStats>,
     epoch: Instant,
     fps: u32,
@@ -221,6 +226,7 @@ impl Engine {
             outputs: Mutex::default(),
             encoder_input: Mutex::new(None),
             audio_encoder: Mutex::new(None),
+            monitor: Mutex::new(None),
             stats: Mutex::default(),
             epoch: Instant::now(),
             fps: v.fps.max(1),
@@ -316,6 +322,7 @@ impl Engine {
             keep
         });
         drop(mixer);
+        let echo_guard = self.sync_monitor(project);
         self.audio_failed.retain(|id, at| {
             project.audio.iter().any(|a| a.id == *id) && at.elapsed() < Duration::from_secs(5)
         });
@@ -342,7 +349,35 @@ impl Engine {
             let mut mixer = self.shared.mixer.lock().unwrap();
             mixer.set_gain(a.id.0, if a.muted { 0.0 } else { a.volume });
             mixer.set_effects(a.id.0, a.voice_fx.then_some(a.gate_db), a.duck);
+            let monitor = project.settings.monitor.enabled
+                && a.monitor
+                && !echo_guard.as_ref().is_some_and(|s| would_echo(s, &a.kind));
+            mixer.set_monitor(a.id.0, monitor);
         }
+    }
+
+    /// Starts, reconfigures or stops the monitor output. Returns its status.
+    fn sync_monitor(&self, project: &Project) -> Option<MonitorStatus> {
+        let m = &project.settings.monitor;
+        let mut slot = self.shared.monitor.lock().unwrap();
+        if !m.enabled {
+            *slot = None;
+            return None;
+        }
+        let config = MonitorConfig {
+            device_id: m.device_id.clone(),
+            profiles: m.profiles.clone(),
+        };
+        let out = slot.get_or_insert_with(|| MonitorOutput::start(config.clone()));
+        out.configure(&config);
+        Some(out.status())
+    }
+
+    /// True if monitoring this source would play desktop audio back into
+    /// the device it's captured from (an endless echo).
+    pub fn monitor_would_echo(&self, kind: &AudioSourceKind) -> bool {
+        let slot = self.shared.monitor.lock().unwrap();
+        slot.as_ref().is_some_and(|m| would_echo(&m.status(), kind))
     }
 
     fn sync_video(&self, items: &[SceneItem]) {
@@ -365,6 +400,13 @@ impl Engine {
 
     pub fn stats(&self) -> EngineStats {
         let mut s = self.shared.stats.lock().unwrap().clone();
+        s.monitor = self
+            .shared
+            .monitor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.status());
         s.private_bytes = sysinfo::private_bytes();
         s.working_set = sysinfo::working_set();
         s
@@ -575,10 +617,23 @@ impl Drop for Engine {
             let _ = t.join();
         }
         self.audio_sources.clear();
+        *self.shared.monitor.lock().unwrap() = None;
         self.shared.video.lock().unwrap().clear();
         unsafe {
             windows::Win32::Media::timeEndPeriod(1);
         }
+    }
+}
+
+fn would_echo(status: &MonitorStatus, kind: &AudioSourceKind) -> bool {
+    let AudioSourceKind::Desktop { device_id } = kind else {
+        return false;
+    };
+    let captured = device_id.as_ref().or(status.default_id.as_ref());
+    match (&status.device, captured) {
+        (Some(d), Some(c)) => d.id == *c,
+        // Not known yet: be safe.
+        _ => true,
     }
 }
 
@@ -713,7 +768,16 @@ fn audio_loop(shared: &Shared) {
         was_encoding = encoder.is_some();
         while produced + chunk as u64 <= target {
             let ts_us = (produced * 1_000_000 / rate) as i64;
-            let mixed = shared.mixer.lock().unwrap().mix(chunk);
+            let mixed = {
+                let mut m = shared.mixer.lock().unwrap();
+                let mixed = m.mix(chunk);
+                if let Some(bus) = m.monitor_out() {
+                    if let Some(out) = shared.monitor.lock().unwrap().as_ref() {
+                        out.push(bus);
+                    }
+                }
+                mixed
+            };
             produced += chunk as u64;
             if let Some((aac, route)) = &encoder {
                 pcm.clear();

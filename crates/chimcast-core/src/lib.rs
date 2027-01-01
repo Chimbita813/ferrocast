@@ -6,6 +6,7 @@
 
 pub mod snap;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -205,6 +206,9 @@ pub struct AudioSource {
     /// Duck this source while a voice-processed mic is talking (music beds).
     #[serde(default)]
     pub duck: bool,
+    /// Also play this source through the monitor output (hear it yourself).
+    #[serde(default)]
+    pub monitor: bool,
 }
 
 fn default_gate_db() -> f32 {
@@ -263,6 +267,9 @@ pub struct Settings {
     /// Check GitHub for a newer build on launch and install it.
     #[serde(default = "enabled")]
     pub auto_update: bool,
+    /// Monitor output: where you hear yourself, with a sound profile per device.
+    #[serde(default)]
+    pub monitor: MonitorSettings,
     /// One-time upgrades already applied to this project (see [`Project::load`]).
     #[serde(default)]
     pub upgrades: u32,
@@ -302,9 +309,194 @@ impl Default for Settings {
                 twitch_refresh: String::new(),
             },
             auto_update: true,
+            monitor: MonitorSettings::default(),
             upgrades: UPGRADES,
         }
     }
+}
+
+/// The kind of playback device a [`SoundProfile`] is tuned for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Flat,
+    DesktopSpeakers,
+    LaptopSpeakers,
+    Headphones,
+    Earbuds,
+    Soundbar,
+}
+
+impl DeviceKind {
+    pub const ALL: [DeviceKind; 6] = [
+        DeviceKind::DesktopSpeakers,
+        DeviceKind::Headphones,
+        DeviceKind::Earbuds,
+        DeviceKind::Soundbar,
+        DeviceKind::LaptopSpeakers,
+        DeviceKind::Flat,
+    ];
+
+    /// Picks a starting preset from what Windows reports about an output:
+    /// its endpoint form factor (`EndpointFormFactor` value), the bus it's on
+    /// (`BTHENUM`, `USB`, `HDAUDIO`...) and its name.
+    pub fn guess(form_factor: i32, enumerator: &str, name: &str) -> DeviceKind {
+        let name = name.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+        let bluetooth = enumerator.eq_ignore_ascii_case("BTHENUM")
+            || enumerator.eq_ignore_ascii_case("BTHLEDEVICE")
+            || has(&["bluetooth", "hands-free"]);
+        if has(&[
+            "airpods", "buds", "earbud", "earphone", "in-ear", "wf-", "beats",
+        ]) {
+            return DeviceKind::Earbuds;
+        }
+        if has(&[
+            "soundbar",
+            "sound bar",
+            " tv",
+            "tv ",
+            "hdmi",
+            "display audio",
+        ]) {
+            return DeviceKind::Soundbar;
+        }
+        match form_factor {
+            // Headphones, Headset, Handset.
+            3 | 5 | 6 if bluetooth => DeviceKind::Earbuds,
+            3 | 5 | 6 => DeviceKind::Headphones,
+            // S/PDIF, HDMI/DisplayPort: usually a receiver, soundbar or TV.
+            8 | 9 => DeviceKind::Soundbar,
+            _ if has(&["headphone", "headset"]) => DeviceKind::Headphones,
+            _ if bluetooth => DeviceKind::Earbuds,
+            _ if has(&["laptop", "internal speaker"]) => DeviceKind::LaptopSpeakers,
+            _ => DeviceKind::DesktopSpeakers,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceKind::Flat => "Flat (no changes)",
+            DeviceKind::DesktopSpeakers => "Desktop speakers",
+            DeviceKind::LaptopSpeakers => "Laptop speakers",
+            DeviceKind::Headphones => "Headphones",
+            DeviceKind::Earbuds => "Earbuds (AirPods etc.)",
+            DeviceKind::Soundbar => "Soundbar / TV",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            DeviceKind::Flat => "Plays the mix exactly as it is.",
+            DeviceKind::DesktopSpeakers => "A little extra low end and air for small desk speakers.",
+            DeviceKind::LaptopSpeakers => {
+                "Cuts bass the tiny speakers can't play (so they don't rattle) and pushes voices forward."
+            }
+            DeviceKind::Headphones => "Crossfeed so hard-panned audio isn't tiring, slightly softer highs.",
+            DeviceKind::Earbuds => {
+                "Quieter start, tamed highs and crossfeed, since earbuds sit right in your ear."
+            }
+            DeviceKind::Soundbar => "Less boom, clearer voices for room speakers and TVs.",
+        }
+    }
+}
+
+/// Listening settings for one playback device. Only what you hear changes;
+/// the stream and recording mix are never affected.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundProfile {
+    /// The preset this profile started from.
+    pub kind: DeviceKind,
+    /// dB, -30 ..= 6.
+    pub volume_db: f32,
+    /// Low shelf at 120 Hz, dB, -12 ..= 12.
+    pub bass_db: f32,
+    /// Presence at 2.5 kHz, dB, -12 ..= 12.
+    pub voice_db: f32,
+    /// High shelf at 8 kHz, dB, -12 ..= 12.
+    pub treble_db: f32,
+    /// High-pass cutoff in Hz, 0 = off.
+    pub low_cut_hz: f32,
+    /// -1 left ..= 1 right.
+    pub balance: f32,
+    pub crossfeed: bool,
+    pub night_mode: bool,
+    pub mono: bool,
+}
+
+impl Default for SoundProfile {
+    fn default() -> Self {
+        Self::preset(DeviceKind::Flat)
+    }
+}
+
+impl SoundProfile {
+    pub fn preset(kind: DeviceKind) -> Self {
+        let flat = SoundProfile {
+            kind,
+            volume_db: 0.0,
+            bass_db: 0.0,
+            voice_db: 0.0,
+            treble_db: 0.0,
+            low_cut_hz: 0.0,
+            balance: 0.0,
+            crossfeed: false,
+            night_mode: false,
+            mono: false,
+        };
+        match kind {
+            DeviceKind::Flat => flat,
+            DeviceKind::DesktopSpeakers => SoundProfile {
+                bass_db: 2.0,
+                treble_db: 1.0,
+                low_cut_hz: 40.0,
+                ..flat
+            },
+            DeviceKind::LaptopSpeakers => SoundProfile {
+                bass_db: -3.0,
+                voice_db: 3.0,
+                low_cut_hz: 150.0,
+                night_mode: true,
+                ..flat
+            },
+            DeviceKind::Headphones => SoundProfile {
+                treble_db: -1.0,
+                crossfeed: true,
+                ..flat
+            },
+            DeviceKind::Earbuds => SoundProfile {
+                volume_db: -4.0,
+                bass_db: 1.0,
+                treble_db: -2.0,
+                crossfeed: true,
+                ..flat
+            },
+            DeviceKind::Soundbar => SoundProfile {
+                bass_db: -2.0,
+                voice_db: 2.5,
+                ..flat
+            },
+        }
+    }
+
+    /// True if the settings still match the preset they came from.
+    pub fn is_preset(&self) -> bool {
+        *self == Self::preset(self.kind)
+    }
+}
+
+/// The monitor output: a local-only mix of the sources marked "monitor".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorSettings {
+    pub enabled: bool,
+    /// Playback device; `None` follows the Windows default output, so the
+    /// profile switches when Windows does (e.g. AirPods connect).
+    pub device_id: Option<String>,
+    /// Saved profile per playback device id. Devices without one get a
+    /// preset picked from what kind of device Windows says it is.
+    pub profiles: BTreeMap<String, SoundProfile>,
 }
 
 /// Well-known ingest servers shown in the settings UI.
@@ -457,6 +649,7 @@ impl Project {
             muted: false,
             gate_db: default_gate_db(),
             duck: false,
+            monitor: false,
         });
         id
     }
@@ -517,6 +710,59 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guesses_device_kind() {
+        use DeviceKind::*;
+        assert_eq!(
+            DeviceKind::guess(3, "BTHENUM", "Headphones (Milton's AirPods Pro)"),
+            Earbuds
+        );
+        assert_eq!(
+            DeviceKind::guess(5, "BTHENUM", "Headset (WH-1000XM5 Hands-Free)"),
+            Earbuds
+        );
+        assert_eq!(
+            DeviceKind::guess(3, "USB", "Headphones (HyperX Cloud II)"),
+            Headphones
+        );
+        assert_eq!(
+            DeviceKind::guess(9, "HDAUDIO", "LG TV (NVIDIA High Definition Audio)"),
+            Soundbar
+        );
+        assert_eq!(
+            DeviceKind::guess(8, "HDAUDIO", "Digital Output (Realtek)"),
+            Soundbar
+        );
+        assert_eq!(
+            DeviceKind::guess(1, "HDAUDIO", "Speakers (Realtek(R) Audio)"),
+            DesktopSpeakers
+        );
+        assert_eq!(DeviceKind::guess(1, "USB", "Samsung Soundbar"), Soundbar);
+    }
+
+    #[test]
+    fn monitor_settings_round_trip_and_old_projects_load() {
+        let mut p = Project::default();
+        p.settings.monitor.enabled = true;
+        p.settings.monitor.profiles.insert(
+            "{0.0.0.00000000}.{airpods}".into(),
+            SoundProfile::preset(DeviceKind::Earbuds),
+        );
+        p.audio[1].monitor = true;
+        let json = serde_json::to_string(&p).unwrap();
+        let q: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, q);
+        assert!(q.settings.monitor.profiles.values().all(|s| s.is_preset()));
+
+        // Files from before monitoring existed still load, with it off.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["settings"].as_object_mut().unwrap().remove("monitor");
+        v["audio"][1].as_object_mut().unwrap().remove("monitor");
+        let old: Project = serde_json::from_value(v).unwrap();
+        assert!(!old.settings.monitor.enabled);
+        assert!(!old.audio[1].monitor);
+    }
 
     #[test]
     fn old_projects_get_voice_on_their_mics_once() {

@@ -87,6 +87,8 @@ struct SourceState {
     voice: Option<VoiceChain>,
     /// Ducks under the voice, if turned on (music beds, alerts).
     duck: Option<Ducker>,
+    /// Also sent to the monitor bus (what the streamer hears locally).
+    monitor: bool,
     scratch: Vec<f32>,
 }
 
@@ -99,6 +101,7 @@ impl SourceState {
             peak: 0.0,
             voice: None,
             duck: None,
+            monitor: false,
             scratch: Vec::new(),
         }
     }
@@ -154,6 +157,9 @@ pub struct Mixer {
     loudness: Loudness,
     master_peak: f32,
     voice_active: bool,
+    /// Sum of monitored sources from the last [`Mixer::mix`], before the
+    /// stream limiter. Empty when nothing is monitored.
+    monitor: Vec<f32>,
     /// Upper bound on buffered audio per source, in frames. Older audio is dropped.
     max_latency_frames: usize,
 }
@@ -166,6 +172,7 @@ impl Default for Mixer {
             loudness: Loudness::default(),
             master_peak: 0.0,
             voice_active: false,
+            monitor: Vec::new(),
             max_latency_frames: SAMPLE_RATE as usize / 5,
         }
     }
@@ -223,6 +230,20 @@ impl Mixer {
         }
     }
 
+    /// Sends a source to the monitor bus as well as the stream.
+    pub fn set_monitor(&mut self, source: u64, on: bool) {
+        self.sources
+            .entry(source)
+            .or_insert_with(|| SourceState::new(Resampler::new(SAMPLE_RATE, CHANNELS), 1.0))
+            .monitor = on;
+    }
+
+    /// The monitor mix from the last [`Mixer::mix`] (same length), or `None`
+    /// when no source is monitored.
+    pub fn monitor_out(&self) -> Option<&[f32]> {
+        (!self.monitor.is_empty()).then_some(&self.monitor[..])
+    }
+
     pub fn remove(&mut self, source: u64) {
         self.sources.remove(&source);
     }
@@ -233,17 +254,29 @@ impl Mixer {
     pub fn mix(&mut self, frames: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; frames * CHANNELS];
         let mut voice = false;
-        for st in self.sources.values_mut().filter(|s| s.duck.is_none()) {
-            st.pull(out.len(), false);
-            voice |= st.voice.as_ref().is_some_and(|v| v.is_open()) && st.gain > 0.0;
-            for (o, s) in out.iter_mut().zip(&st.scratch) {
-                *o += s;
-            }
+        let monitoring = self.sources.values().any(|s| s.monitor);
+        self.monitor.clear();
+        if monitoring {
+            self.monitor.resize(out.len(), 0.0);
         }
-        for st in self.sources.values_mut().filter(|s| s.duck.is_some()) {
-            st.pull(out.len(), voice);
-            for (o, s) in out.iter_mut().zip(&st.scratch) {
-                *o += s;
+        for ducked in [false, true] {
+            for st in self
+                .sources
+                .values_mut()
+                .filter(|s| s.duck.is_some() == ducked)
+            {
+                st.pull(out.len(), voice && ducked);
+                if !ducked {
+                    voice |= st.voice.as_ref().is_some_and(|v| v.is_open()) && st.gain > 0.0;
+                }
+                for (o, s) in out.iter_mut().zip(&st.scratch) {
+                    *o += s;
+                }
+                if st.monitor {
+                    for (o, s) in self.monitor.iter_mut().zip(&st.scratch) {
+                        *o += s;
+                    }
+                }
             }
         }
         self.voice_active = voice;
@@ -350,6 +383,21 @@ mod tests {
         assert!(m.take_master().voice_active);
         let peaks: HashMap<u64, f32> = m.take_peaks().into_iter().collect();
         assert!(peaks[&2] < -30.0, "music at {} dB", peaks[&2]);
+    }
+
+    #[test]
+    fn monitor_bus_carries_only_monitored_sources() {
+        let mut m = Mixer::new();
+        m.push(1, 48_000, 2, &[0.25, 0.25]);
+        m.push(2, 48_000, 2, &[0.5, 0.5]);
+        m.mix(1);
+        assert!(m.monitor_out().is_none());
+        m.set_monitor(2, true);
+        m.push(1, 48_000, 2, &[0.25, 0.25]);
+        m.push(2, 48_000, 2, &[0.125, 0.125]);
+        let out = m.mix(2);
+        assert_eq!(out, vec![0.375, 0.375, 0.0, 0.0]);
+        assert_eq!(m.monitor_out().unwrap(), &[0.125, 0.125, 0.0, 0.0]);
     }
 
     #[test]
