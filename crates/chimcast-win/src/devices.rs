@@ -1,17 +1,21 @@
 //! Enumeration of things the user can capture: monitors, windows, webcams, audio endpoints.
 
+use chimcast_core::DeviceKind;
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{
+    PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName,
+};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eRender, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_FormFactor, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToBSTR;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToBSTR, PropVariantToUInt32};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -242,4 +246,66 @@ pub fn microphones() -> Result<Vec<AudioDevice>> {
 
 pub fn speakers() -> Result<Vec<AudioDevice>> {
     audio_endpoints(eRender)
+}
+
+/// A playback device and the kind of device it looks like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+}
+
+/// Reads id, name and a [`DeviceKind`] guess for a playback endpoint.
+pub fn describe_output(device: &IMMDevice) -> Result<OutputDevice> {
+    unsafe {
+        let id_ptr = device.GetId()?;
+        let id = id_ptr.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id_ptr.0 as *const _));
+        let store = device.OpenPropertyStore(STGM_READ)?;
+        let text = |key| {
+            store
+                .GetValue(key)
+                .and_then(|v| PropVariantToBSTR(&v))
+                .map(|b| b.to_string())
+                .unwrap_or_default()
+        };
+        let name = text(&PKEY_Device_FriendlyName);
+        let enumerator = text(&PKEY_Device_EnumeratorName);
+        // 10 = UnknownFormFactor.
+        let form = store
+            .GetValue(&PKEY_AudioEndpoint_FormFactor)
+            .and_then(|v| PropVariantToUInt32(&v))
+            .map_or(10, |f| f as i32);
+        Ok(OutputDevice {
+            kind: DeviceKind::guess(form, &enumerator, &name),
+            name: if name.is_empty() { id.clone() } else { name },
+            id,
+        })
+    }
+}
+
+/// The Windows default playback device right now.
+pub fn default_output() -> Result<OutputDevice> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        describe_output(&enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?)
+    }
+}
+
+/// Every active playback device, described.
+pub fn outputs() -> Result<Vec<OutputDevice>> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let mut out = Vec::new();
+        for i in 0..collection.GetCount()? {
+            if let Ok(d) = describe_output(&collection.Item(i)?) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
 }

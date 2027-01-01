@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use chimcast_core::snap::{self, Guide};
 use chimcast_core::{
-    AudioSourceKind, Id, Project, Rect, VideoSourceKind, AUDIO_BITRATES_KBPS, STREAM_PRESETS,
+    AudioSourceKind, DeviceKind, Id, Project, Rect, SoundProfile, VideoSourceKind,
+    AUDIO_BITRATES_KBPS, STREAM_PRESETS,
 };
 use chimcast_media::output::OutputState;
 use chimcast_win::{devices, Engine};
@@ -133,6 +134,14 @@ pub struct UiState {
     no_snap: bool,
     /// Audio source picked from the mixer's "+" menu, added after the frame.
     add_audio: Option<(String, AudioSourceKind)>,
+    show_monitor: bool,
+    /// Playback devices and the Windows default, refreshed every few seconds
+    /// while the monitor window is open.
+    outputs: Option<(
+        Instant,
+        Vec<devices::OutputDevice>,
+        Option<devices::OutputDevice>,
+    )>,
 }
 
 /// Meter key for the master output.
@@ -309,6 +318,9 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
     }
     if let Some(dialog) = st.add_dialog {
         add_dialog(ui.ctx(), st, project, dialog);
+    }
+    if st.show_monitor {
+        monitor_window(ui.ctx(), st, project, engine);
     }
     if st.show_settings {
         let mut open = true;
@@ -2478,6 +2490,10 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                                     );
                                 }
                                 ui.checkbox(&mut a.duck, "Duck under my voice").on_hover_text(DUCK_TIP);
+                                ui.checkbox(&mut a.monitor, "Hear it in my monitor").on_hover_text(
+                                    "Play this source on your speakers or headphones too. \
+                                     Turn monitoring on and pick a sound profile under Monitor.",
+                                );
                                 ui.separator();
                                 if ui.button("Remove").clicked() {
                                     remove = Some(a.id);
@@ -2512,7 +2528,7 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                     .on_hover_text(tip);
                 ui.label(egui::RichText::new(format!("LUFS · {}", short_verdict(&text, master.loudness_lufs))).size(10.5).color(theme::WEAK))
                     .on_hover_text(tip);
-                let mh = (ui.available_height() - 22.0).max(30.0);
+                let mh = (ui.available_height() - 46.0).max(30.0);
                 let (mr, _) = ui.allocate_exact_size(Vec2::new(14.0, mh), Sense::hover());
                 let m = st.meters.entry(MASTER).or_default();
                 m.update(db_to_meter(master.peak_db));
@@ -2525,6 +2541,7 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                 ui.label(lim.size(10.0)).on_hover_text(
                     "The limiter catches peaks at -1 dB so the stream never crackles. If it's busy all the time, something is too loud.",
                 );
+                monitor_button(ui, st, project, &stats.monitor);
             });
         });
     });
@@ -2535,6 +2552,301 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
     if let Some((name, kind)) = st.add_audio.take() {
         project.add_audio(&name, kind);
     }
+}
+
+fn short_kind(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Flat => "Flat",
+        DeviceKind::DesktopSpeakers => "Speakers",
+        DeviceKind::LaptopSpeakers => "Laptop",
+        DeviceKind::Headphones => "Headphones",
+        DeviceKind::Earbuds => "Earbuds",
+        DeviceKind::Soundbar => "Soundbar",
+    }
+}
+
+/// Small button under the master meter that opens the monitor window and
+/// says what's playing where.
+fn monitor_button(
+    ui: &mut Ui,
+    st: &mut UiState,
+    project: &Project,
+    status: &Option<chimcast_win::monitor::MonitorStatus>,
+) {
+    let m = &project.settings.monitor;
+    let (text, color, tip) = match status {
+        Some(s) if s.error.is_some() => (
+            "Monitor: no device".to_string(),
+            theme::WARN,
+            s.error.clone().unwrap_or_default(),
+        ),
+        Some(s) => {
+            let kind = s
+                .device
+                .as_ref()
+                .map(|d| m.profiles.get(&d.id).map_or(d.kind, |p| p.kind))
+                .unwrap_or(DeviceKind::Flat);
+            let name = s.device.as_ref().map_or("", |d| d.name.as_str());
+            (
+                format!("Monitor · {}", short_kind(kind)),
+                theme::ACCENT,
+                format!(
+                    "Playing on {name} with the {} profile. Click to change.",
+                    kind.label()
+                ),
+            )
+        }
+        None => (
+            "Monitor off".to_string(),
+            theme::WEAK,
+            "Hear yourself on speakers, headphones or AirPods, with a sound profile for each. \
+             Your stream is never affected."
+                .to_string(),
+        ),
+    };
+    let b = egui::Button::new(egui::RichText::new(text).size(10.5).color(color))
+        .fill(theme::BG)
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(ui.available_width(), 20.0));
+    if ui.add(b).on_hover_text(tip).clicked() {
+        st.show_monitor = !st.show_monitor;
+    }
+}
+
+/// Monitor output and per-device sound profiles.
+fn monitor_window(ctx: &egui::Context, st: &mut UiState, project: &mut Project, engine: &Engine) {
+    let stale = st
+        .outputs
+        .as_ref()
+        .is_none_or(|(at, _, _)| at.elapsed() > Duration::from_secs(3));
+    if stale {
+        st.outputs = Some((
+            Instant::now(),
+            devices::outputs().unwrap_or_default(),
+            devices::default_output().ok(),
+        ));
+    }
+    let (list, default) = match &st.outputs {
+        Some((_, l, d)) => (l.clone(), d.clone()),
+        None => (Vec::new(), None),
+    };
+    let status = engine.stats().monitor;
+    let mut open = true;
+    egui::Window::new("Monitor & sound profiles")
+        .open(&mut open)
+        .resizable(false)
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            let m = &mut project.settings.monitor;
+            ui.label(
+                egui::RichText::new(
+                    "Hear your mic and other sources on your own speakers or headphones. \
+                     Each device keeps its own sound profile. Only what you hear changes: \
+                     your stream and recordings stay exactly the same.",
+                )
+                .color(theme::WEAK),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(&mut m.enabled, egui::RichText::new("Monitor on").strong());
+
+            ui.horizontal(|ui| {
+                ui.label("Play on");
+                let label = |d: &devices::OutputDevice| format!("{} ({})", d.name, short_kind(d.kind));
+                let current = match &m.device_id {
+                    None => "Windows default (follows Windows)".to_string(),
+                    Some(id) => list
+                        .iter()
+                        .find(|d| d.id == *id)
+                        .map_or("Device not connected".to_string(), label),
+                };
+                egui::ComboBox::from_id_salt("monitor-device")
+                    .width(300.0)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut m.device_id, None, "Windows default (follows Windows)")
+                            .on_hover_text(
+                                "Switches when Windows does, e.g. when AirPods connect, \
+                                 and picks up that device's profile.",
+                            );
+                        for d in &list {
+                            ui.selectable_value(&mut m.device_id, Some(d.id.clone()), label(d));
+                        }
+                    });
+            });
+
+            // The device whose profile is shown: what's playing, else what would.
+            let target = status
+                .as_ref()
+                .and_then(|s| s.device.clone())
+                .or_else(|| match &m.device_id {
+                    Some(id) => list.iter().find(|d| d.id == *id).cloned(),
+                    None => default.clone(),
+                });
+            if let Some(s) = &status {
+                if let Some(e) = &s.error {
+                    ui.colored_label(theme::WARN, format!("Can't play on that device: {e}"));
+                } else if let Some(d) = &s.device {
+                    ui.colored_label(theme::MINT, format!("Playing on {}", d.name));
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            let Some(device) = target else {
+                ui.label("No playback device found.");
+                return;
+            };
+            let saved = m.profiles.contains_key(&device.id);
+            let mut p = m
+                .profiles
+                .get(&device.id)
+                .copied()
+                .unwrap_or_else(|| SoundProfile::preset(device.kind));
+            let before = p;
+            ui.label(egui::RichText::new(format!("Sound profile for {}", device.name)).strong());
+            if !saved {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Looks like {}, so it starts on that preset.",
+                        device.kind.label().to_lowercase()
+                    ))
+                    .size(11.0)
+                    .color(theme::WEAK),
+                );
+            }
+            egui::Grid::new("monitor-profile")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Preset");
+                    egui::ComboBox::from_id_salt("monitor-preset")
+                        .width(220.0)
+                        .selected_text(if p.is_preset() {
+                            p.kind.label().to_string()
+                        } else {
+                            format!("{} (adjusted)", p.kind.label())
+                        })
+                        .show_ui(ui, |ui| {
+                            for k in DeviceKind::ALL {
+                                if ui
+                                    .selectable_label(p.kind == k && p.is_preset(), k.label())
+                                    .on_hover_text(k.blurb())
+                                    .clicked()
+                                {
+                                    p = SoundProfile::preset(k);
+                                }
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(egui::RichText::new(p.kind.blurb()).size(11.0).color(theme::WEAK));
+                    ui.end_row();
+
+                    let db = |ui: &mut Ui, v: &mut f32, range, tip: &str| {
+                        ui.add(
+                            egui::Slider::new(v, range)
+                                .suffix(" dB")
+                                .step_by(0.5)
+                                .fixed_decimals(1),
+                        )
+                        .on_hover_text(tip);
+                    };
+                    ui.label("Volume");
+                    db(ui, &mut p.volume_db, -30.0..=6.0, "How loud the monitor plays on this device.");
+                    ui.end_row();
+                    ui.label("Bass");
+                    db(ui, &mut p.bass_db, -12.0..=12.0, "Low end, around 120 Hz and below.");
+                    ui.end_row();
+                    ui.label("Voices");
+                    db(ui, &mut p.voice_db, -12.0..=12.0, "Presence around 2.5 kHz: makes speech and vocals clearer.");
+                    ui.end_row();
+                    ui.label("Treble");
+                    db(ui, &mut p.treble_db, -12.0..=12.0, "Sparkle and hiss, 8 kHz and up. Turn down if it's harsh.");
+                    ui.end_row();
+                    ui.label("Low cut");
+                    ui.add(
+                        egui::Slider::new(&mut p.low_cut_hz, 0.0..=250.0)
+                            .step_by(10.0)
+                            .custom_formatter(|v, _| {
+                                if v < 20.0 { "off".into() } else { format!("{v:.0} Hz") }
+                            }),
+                    )
+                    .on_hover_text("Removes bass the speaker can't play, so it doesn't rattle or distort.");
+                    ui.end_row();
+                    ui.label("Balance");
+                    ui.add(
+                        egui::Slider::new(&mut p.balance, -1.0..=1.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| {
+                                if v.abs() < 0.01 {
+                                    "center".into()
+                                } else if v < 0.0 {
+                                    format!("L {:.0}%", -v * 100.0)
+                                } else {
+                                    format!("R {:.0}%", v * 100.0)
+                                }
+                            }),
+                    );
+                    ui.end_row();
+                    ui.label("");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut p.crossfeed, "Crossfeed").on_hover_text(
+                            "Lets each ear hear a little of the other side, like speakers do. \
+                             Less tiring on headphones.",
+                        );
+                        ui.checkbox(&mut p.night_mode, "Night mode").on_hover_text(
+                            "Turns loud moments down and quiet ones up, for late nights or TV speakers.",
+                        );
+                        ui.checkbox(&mut p.mono, "Mono").on_hover_text(
+                            "Both sides the same. Handy with one earbud in.",
+                        );
+                    });
+                    ui.end_row();
+                });
+            if p != before {
+                m.profiles.insert(device.id.clone(), p);
+            }
+            if saved && !p.is_preset() && ui.button("Reset to preset").clicked() {
+                m.profiles.insert(device.id.clone(), SoundProfile::preset(p.kind));
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(egui::RichText::new("What you hear").strong());
+            if project.audio.is_empty() {
+                ui.label("No audio sources yet.");
+            }
+            let default_id = default.as_ref().map(|d| d.id.clone());
+            for a in &mut project.audio {
+                let echo = match &a.kind {
+                    AudioSourceKind::Desktop { device_id } => {
+                        device_id.clone().or(default_id.clone()).as_deref() == Some(device.id.as_str())
+                    }
+                    AudioSourceKind::Microphone { .. } => false,
+                };
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!echo, |ui| {
+                        ui.checkbox(&mut a.monitor, &a.name);
+                    });
+                    if echo {
+                        ui.label(
+                            egui::RichText::new("already plays here (monitoring it would echo)")
+                                .size(11.0)
+                                .color(theme::WEAK),
+                        );
+                    }
+                });
+            }
+            if project.settings.monitor.enabled && !project.audio.iter().any(|a| a.monitor) {
+                ui.label(
+                    egui::RichText::new("Tick a source above to hear it.")
+                        .size(11.0)
+                        .color(theme::WARN),
+                );
+            }
+        });
+    st.show_monitor = open;
 }
 
 fn short_verdict(text: &str, lufs: f32) -> &'static str {
@@ -2736,6 +3048,20 @@ fn settings(ui: &mut Ui, st: &mut UiState, project: &mut Project, live: bool) {
                     .hint_text("for Test Widgets")
                     .desired_width(260.0),
             );
+            ui.end_row();
+
+            ui.label(egui::RichText::new("Audio").strong());
+            ui.end_row();
+            ui.label("Monitor");
+            if ui
+                .button("Monitor & sound profiles…")
+                .on_hover_text(
+                    "Hear yourself, with settings for speakers, headphones, AirPods or a soundbar",
+                )
+                .clicked()
+            {
+                st.show_monitor = true;
+            }
             ui.end_row();
 
             ui.label(egui::RichText::new("App").strong());

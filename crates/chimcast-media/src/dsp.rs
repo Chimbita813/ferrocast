@@ -322,6 +322,257 @@ impl Loudness {
     }
 }
 
+/// Listening settings for one playback device (see [`OutputChain`]).
+/// These only shape what the streamer hears; the stream mix never sees them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToneSettings {
+    /// Overall level, dB.
+    pub volume_db: f32,
+    /// Low shelf at 120 Hz, dB.
+    pub bass_db: f32,
+    /// Presence bell at 2.5 kHz (voices, dialogue), dB.
+    pub voice_db: f32,
+    /// High shelf at 8 kHz, dB.
+    pub treble_db: f32,
+    /// High-pass below this frequency; 0 turns it off. Keeps small speakers
+    /// from distorting on bass they can't play.
+    pub low_cut_hz: f32,
+    /// -1 is all left, 1 is all right.
+    pub balance: f32,
+    /// Blend a little of each side into the other, the way speakers reach
+    /// both ears. Makes hard-panned audio less tiring on headphones.
+    pub crossfeed: bool,
+    /// Squash loud moments and lift quiet ones, for late nights or TV speakers.
+    pub night_mode: bool,
+    /// Sum to mono (one earbud in, or a mono speaker).
+    pub mono: bool,
+}
+
+impl Default for ToneSettings {
+    fn default() -> Self {
+        Self {
+            volume_db: 0.0,
+            bass_db: 0.0,
+            voice_db: 0.0,
+            treble_db: 0.0,
+            low_cut_hz: 0.0,
+            balance: 0.0,
+            crossfeed: false,
+            night_mode: false,
+            mono: false,
+        }
+    }
+}
+
+impl Biquad {
+    /// RBJ cookbook low shelf (slope 1).
+    fn low_shelf(freq: f32, db: f32) -> Self {
+        let a = 10f32.powf(db / 40.0);
+        let w = std::f32::consts::TAU * freq / SAMPLE_RATE as f32;
+        let (s, c) = w.sin_cos();
+        let alpha = s / 2.0 * std::f32::consts::SQRT_2;
+        let k = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * c + k;
+        Self::new(
+            [
+                a * ((a + 1.0) - (a - 1.0) * c + k) / a0,
+                2.0 * a * ((a - 1.0) - (a + 1.0) * c) / a0,
+                a * ((a + 1.0) - (a - 1.0) * c - k) / a0,
+            ],
+            [
+                -2.0 * ((a - 1.0) + (a + 1.0) * c) / a0,
+                ((a + 1.0) + (a - 1.0) * c - k) / a0,
+            ],
+        )
+    }
+
+    /// RBJ cookbook high shelf (slope 1).
+    fn high_shelf(freq: f32, db: f32) -> Self {
+        let a = 10f32.powf(db / 40.0);
+        let w = std::f32::consts::TAU * freq / SAMPLE_RATE as f32;
+        let (s, c) = w.sin_cos();
+        let alpha = s / 2.0 * std::f32::consts::SQRT_2;
+        let k = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * c + k;
+        Self::new(
+            [
+                a * ((a + 1.0) + (a - 1.0) * c + k) / a0,
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * c) / a0,
+                a * ((a + 1.0) + (a - 1.0) * c - k) / a0,
+            ],
+            [
+                2.0 * ((a - 1.0) - (a + 1.0) * c) / a0,
+                ((a + 1.0) - (a - 1.0) * c - k) / a0,
+            ],
+        )
+    }
+
+    /// RBJ cookbook peaking EQ.
+    fn peaking(freq: f32, q: f32, db: f32) -> Self {
+        let a = 10f32.powf(db / 40.0);
+        let w = std::f32::consts::TAU * freq / SAMPLE_RATE as f32;
+        let (s, c) = w.sin_cos();
+        let alpha = s / (2.0 * q);
+        let a0 = 1.0 + alpha / a;
+        Self::new(
+            [
+                (1.0 + alpha * a) / a0,
+                -2.0 * c / a0,
+                (1.0 - alpha * a) / a0,
+            ],
+            [-2.0 * c / a0, (1.0 - alpha / a) / a0],
+        )
+    }
+
+    /// RBJ cookbook low-pass.
+    fn lowpass(freq: f32, q: f32) -> Self {
+        let w = std::f32::consts::TAU * freq / SAMPLE_RATE as f32;
+        let (s, c) = w.sin_cos();
+        let alpha = s / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self::new(
+            [(1.0 - c) / 2.0 / a0, (1.0 - c) / a0, (1.0 - c) / 2.0 / a0],
+            [-2.0 * c / a0, (1.0 - alpha) / a0],
+        )
+    }
+
+    /// Changes coefficients, keeping the filter state so there's no click.
+    fn retune(&mut self, other: Biquad) {
+        self.b = other.b;
+        self.a = other.a;
+    }
+}
+
+/// Crossfeed amount: the far ear hears the other side low-passed, about 8 dB down.
+const CROSSFEED_DB: f32 = -8.0;
+const NIGHT_THRESHOLD_DB: f32 = -30.0;
+const NIGHT_RATIO: f32 = 4.0;
+const NIGHT_MAKEUP_DB: f32 = 10.0;
+
+/// Per-device listening chain for the monitor output: low-cut, three-band
+/// tone, crossfeed, night-mode compression, balance/mono, volume and a safety
+/// limiter. Settings can change at any time without clicks.
+#[derive(Clone, Debug)]
+pub struct OutputChain {
+    settings: ToneSettings,
+    low_cut: Option<Biquad>,
+    bass: Biquad,
+    voice: Biquad,
+    treble: Biquad,
+    cross_lp: Biquad,
+    night_env: f32,
+    /// Smoothed output gain so volume moves don't zipper.
+    gain: f32,
+    limiter: Limiter,
+}
+
+impl Default for OutputChain {
+    fn default() -> Self {
+        Self::new(ToneSettings::default())
+    }
+}
+
+impl OutputChain {
+    pub fn new(settings: ToneSettings) -> Self {
+        let mut c = Self {
+            settings,
+            low_cut: None,
+            bass: Biquad::default(),
+            voice: Biquad::default(),
+            treble: Biquad::default(),
+            cross_lp: Biquad::lowpass(700.0, std::f32::consts::FRAC_1_SQRT_2),
+            night_env: 0.0,
+            gain: db_to_lin(settings.volume_db),
+            limiter: Limiter::default(),
+        };
+        c.tune();
+        c
+    }
+
+    pub fn settings(&self) -> ToneSettings {
+        self.settings
+    }
+
+    pub fn set(&mut self, settings: ToneSettings) {
+        if settings != self.settings {
+            self.settings = settings;
+            self.tune();
+        }
+    }
+
+    fn tune(&mut self) {
+        let s = self.settings;
+        self.bass.retune(Biquad::low_shelf(120.0, s.bass_db));
+        self.voice.retune(Biquad::peaking(2500.0, 0.9, s.voice_db));
+        self.treble.retune(Biquad::high_shelf(8000.0, s.treble_db));
+        self.low_cut = if s.low_cut_hz >= 20.0 {
+            let hp = Biquad::highpass(s.low_cut_hz, std::f32::consts::FRAC_1_SQRT_2);
+            match &mut self.low_cut {
+                Some(b) => {
+                    b.retune(hp);
+                    Some(*b)
+                }
+                None => Some(hp),
+            }
+        } else {
+            None
+        };
+    }
+
+    /// Processes interleaved 48 kHz stereo in place.
+    pub fn process(&mut self, buf: &mut [f32]) {
+        let s = self.settings;
+        let cross = db_to_lin(CROSSFEED_DB);
+        let bal = s.balance.clamp(-1.0, 1.0);
+        let (gl, gr) = ((1.0 - bal).min(1.0), (1.0 + bal).min(1.0));
+        let target = db_to_lin(s.volume_db);
+        let smooth = coeff(20.0);
+        let (att, rel) = (coeff(10.0), coeff(250.0));
+        for frame in buf.as_chunks_mut::<CHANNELS>().0 {
+            for (ch, x) in frame.iter_mut().enumerate() {
+                let mut v = *x;
+                if let Some(hp) = &mut self.low_cut {
+                    v = hp.run(ch, v);
+                }
+                v = self.bass.run(ch, v);
+                v = self.voice.run(ch, v);
+                v = self.treble.run(ch, v);
+                *x = v;
+            }
+            let [mut l, mut r] = *frame;
+            if s.crossfeed {
+                let xl = self.cross_lp.run(0, l);
+                let xr = self.cross_lp.run(1, r);
+                // Keep the total level about the same.
+                let norm = 1.0 / (1.0 + cross);
+                (l, r) = ((l + xr * cross) * norm, (r + xl * cross) * norm);
+            }
+            if s.night_mode {
+                let level = l.abs().max(r.abs());
+                let c = if level > self.night_env { att } else { rel };
+                self.night_env = level + c * (self.night_env - level);
+                let over = lin_to_db(self.night_env) - NIGHT_THRESHOLD_DB;
+                let g_db = if over > 0.0 {
+                    -over * (1.0 - 1.0 / NIGHT_RATIO)
+                } else {
+                    0.0
+                } + NIGHT_MAKEUP_DB;
+                let g = db_to_lin(g_db.min(NIGHT_MAKEUP_DB));
+                l *= g;
+                r *= g;
+            }
+            if s.mono {
+                let m = 0.5 * (l + r);
+                (l, r) = (m, m);
+            }
+            self.gain = target + smooth * (self.gain - target);
+            *frame = [l * gl * self.gain, r * gr * self.gain];
+        }
+        // Boosted EQ or volume must never blast ears or clip the device.
+        self.limiter.process(buf);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +658,118 @@ mod tests {
         let mut buf = vec![1.0; 48_000 * 2 * 4];
         d.process(&mut buf, false);
         assert!(d.gain_db() > -0.5);
+    }
+
+    fn rms(buf: &[f32]) -> f32 {
+        (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
+    }
+
+    /// Level change in dB of a steady sine through `settings`, after settling.
+    fn gain_at(settings: ToneSettings, freq: f32) -> f32 {
+        let mut c = OutputChain::new(settings);
+        let mut buf = sine(freq, 0.05, 1.0);
+        let orig = buf.clone();
+        c.process(&mut buf);
+        let half = buf.len() / 2;
+        lin_to_db(rms(&buf[half..]) / rms(&orig[half..]))
+    }
+
+    #[test]
+    fn flat_profile_is_transparent() {
+        for f in [60.0, 1000.0, 10_000.0] {
+            let g = gain_at(ToneSettings::default(), f);
+            assert!(g.abs() < 0.1, "{f} Hz: {g} dB");
+        }
+    }
+
+    #[test]
+    fn tone_controls_hit_their_bands() {
+        let bass = ToneSettings {
+            bass_db: 6.0,
+            ..Default::default()
+        };
+        assert!((gain_at(bass, 40.0) - 6.0).abs() < 0.7);
+        assert!(gain_at(bass, 5000.0).abs() < 0.5);
+        let treble = ToneSettings {
+            treble_db: -6.0,
+            ..Default::default()
+        };
+        assert!((gain_at(treble, 16_000.0) + 6.0).abs() < 0.9);
+        assert!(gain_at(treble, 200.0).abs() < 0.3);
+        let voice = ToneSettings {
+            voice_db: 4.0,
+            ..Default::default()
+        };
+        assert!((gain_at(voice, 2500.0) - 4.0).abs() < 0.3);
+        let cut = ToneSettings {
+            low_cut_hz: 150.0,
+            ..Default::default()
+        };
+        assert!(gain_at(cut, 40.0) < -15.0);
+        assert!(gain_at(cut, 2000.0).abs() < 0.3);
+        let vol = ToneSettings {
+            volume_db: -10.0,
+            ..Default::default()
+        };
+        assert!((gain_at(vol, 1000.0) + 10.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn crossfeed_balance_and_mono() {
+        // Left-only low tone reaches the right ear with crossfeed.
+        let left_only: Vec<f32> = sine(200.0, 0.3, 0.5)
+            .chunks(2)
+            .flat_map(|f| [f[0], 0.0])
+            .collect();
+        let mut c = OutputChain::new(ToneSettings {
+            crossfeed: true,
+            ..Default::default()
+        });
+        let mut buf = left_only.clone();
+        c.process(&mut buf);
+        let right: Vec<f32> = buf.chunks(2).map(|f| f[1]).collect();
+        let r = lin_to_db(peak(&right[12_000..]) / 0.3);
+        assert!((-14.0..-6.0).contains(&r), "crossfeed {r} dB");
+
+        let mut c = OutputChain::new(ToneSettings {
+            mono: true,
+            ..Default::default()
+        });
+        let mut buf = left_only.clone();
+        c.process(&mut buf);
+        assert!(buf.chunks(2).all(|f| (f[0] - f[1]).abs() < 1e-6));
+
+        let mut c = OutputChain::new(ToneSettings {
+            balance: 1.0,
+            ..Default::default()
+        });
+        let mut buf = sine(1000.0, 0.3, 0.2);
+        c.process(&mut buf);
+        assert!(buf.chunks(2).all(|f| f[0] == 0.0));
+    }
+
+    #[test]
+    fn night_mode_narrows_the_range_and_limiter_protects() {
+        let night = ToneSettings {
+            night_mode: true,
+            ..Default::default()
+        };
+        let loud = gain_at(night, 1000.0); // 0.05 amplitude is about -26 dBFS
+        let mut c = OutputChain::new(night);
+        let mut quiet = sine(1000.0, 0.002, 1.0);
+        let orig = quiet.clone();
+        c.process(&mut quiet);
+        let h = quiet.len() / 2;
+        let lift = lin_to_db(rms(&quiet[h..]) / rms(&orig[h..]));
+        assert!(lift > loud + 2.0, "quiet +{lift} dB vs loud {loud} dB");
+
+        let mut c = OutputChain::new(ToneSettings {
+            volume_db: 12.0,
+            bass_db: 12.0,
+            ..Default::default()
+        });
+        let mut buf = sine(60.0, 0.9, 0.5);
+        c.process(&mut buf);
+        assert!(peak(&buf) <= db_to_lin(CEILING_DB) + 1e-4);
     }
 }

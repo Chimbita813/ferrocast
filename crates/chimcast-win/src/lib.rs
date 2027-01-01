@@ -18,6 +18,7 @@ pub mod h264_encoder;
 pub mod http;
 pub mod image;
 pub mod mf;
+pub mod monitor;
 pub mod nv12;
 pub mod streamlabs;
 pub mod sysinfo;
