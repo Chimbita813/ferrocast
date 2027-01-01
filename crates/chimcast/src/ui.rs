@@ -256,6 +256,8 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
                 let rect =
                     ERect::from_min_size(Pos2::new(x, full.min.y), Vec2::new(width, full.height()));
                 x += width + gap;
+                ui.painter()
+                    .add(theme::card_shadow().as_shape(rect, CornerRadius::same(theme::RADIUS)));
                 ui.painter().rect(
                     rect,
                     CornerRadius::same(theme::RADIUS),
@@ -321,64 +323,102 @@ pub fn draw(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut E
 
 const RAIL_W: f32 = 74.0;
 
+/// Section title: a short gold bar, then small semibold capitals.
 fn heading(ui: &mut Ui, text: &str) {
-    let title = egui::RichText::new(text.to_uppercase())
-        .size(11.0)
-        .strong()
-        .extra_letter_spacing(1.2)
-        .color(theme::WEAK);
-    ui.add(egui::Label::new(title).selectable(false));
-    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
+        let title = egui::RichText::new(text.to_uppercase())
+            .family(theme::semibold())
+            .size(11.5)
+            .extra_letter_spacing(1.3)
+            .color(theme::TEXT.gamma_multiply(0.8));
+        ui.add(egui::Label::new(title).selectable(false));
+    });
+    ui.add_space(4.0);
 }
 
-/// A button filled with a left-to-right gradient, painted by hand (egui
+/// A button filled with a top-to-bottom gradient, painted by hand (egui
 /// buttons are flat). Used for the one action that matters most: Go Live.
+/// `sheen` sweeps a faint highlight across it every few seconds.
 fn gradient_button(
     ui: &mut Ui,
     size: Vec2,
     text: &str,
-    left: Color32,
-    right: Color32,
+    stops: &[Color32],
+    text_color: Color32,
+    sheen: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let (left, right) = if response.hovered() {
-        (left.gamma_multiply(1.15), right.gamma_multiply(1.15))
-    } else {
-        (left, right)
-    };
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
     let p = ui.painter();
-    // Soft glow behind it.
-    for i in 1..=4 {
-        let g = rect.expand(i as f32 * 2.0);
+    let glow = stops[stops.len() / 2];
+    // Soft glow behind it, stronger on hover.
+    for i in 1..=5u8 {
         p.rect_filled(
-            g,
+            rect.expand(i as f32 * 1.8),
             CornerRadius::same(theme::RADIUS + i * 2),
-            left.gamma_multiply(0.06),
+            glow.gamma_multiply(0.035 + 0.03 * hover),
         );
     }
+    let lift = |c: Color32| c.lerp_to_gamma(Color32::WHITE, 0.12 * hover);
     let mut mesh = egui::Mesh::default();
-    let r = rect.shrink(0.0);
-    let i = mesh.vertices.len() as u32;
-    mesh.colored_vertex(r.left_top(), left);
-    mesh.colored_vertex(r.right_top(), right);
-    mesh.colored_vertex(r.right_bottom(), right);
-    mesh.colored_vertex(r.left_bottom(), left);
-    mesh.add_triangle(i, i + 1, i + 2);
-    mesh.add_triangle(i, i + 2, i + 3);
-    // Round the corners by painting the mesh, then masking the corners with the header colour.
+    let n = stops.len().max(2);
+    for (i, c) in stops.iter().enumerate() {
+        let y = rect.min.y + rect.height() * i as f32 / (n - 1) as f32;
+        mesh.colored_vertex(Pos2::new(rect.min.x, y), lift(*c));
+        mesh.colored_vertex(Pos2::new(rect.max.x, y), lift(*c));
+    }
+    for i in 0..(n as u32 - 1) {
+        let k = i * 2;
+        mesh.add_triangle(k, k + 1, k + 3);
+        mesh.add_triangle(k, k + 3, k + 2);
+    }
     p.add(egui::Shape::mesh(mesh));
+    if sheen {
+        // A slanted band of light crossing the button once every 4 s.
+        let t = (ui.input(|i| i.time) % 4.0) as f32 / 1.1;
+        if t < 1.0 {
+            let x = rect.min.x - 40.0 + t * (rect.width() + 80.0);
+            let band = vec![
+                Pos2::new(x, rect.min.y),
+                Pos2::new(x + 22.0, rect.min.y),
+                Pos2::new(x + 6.0, rect.max.y),
+                Pos2::new(x - 16.0, rect.max.y),
+            ];
+            p.with_clip_rect(rect).add(egui::Shape::convex_polygon(
+                band,
+                Color32::from_white_alpha(38),
+                Stroke::NONE,
+            ));
+        }
+        ui.ctx().request_repaint();
+    }
+    // Round the corners by masking them with the background colour.
     p.rect_stroke(
         rect.expand(1.5),
         CornerRadius::same(theme::RADIUS + 2),
         Stroke::new(3.0, theme::BG),
         StrokeKind::Inside,
     );
+    // A 1 px highlight along the top edge, like a lit bevel.
+    p.line_segment(
+        [
+            Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
+            Pos2::new(rect.max.x - 8.0, rect.min.y + 1.0),
+        ],
+        Stroke::new(1.0, Color32::from_white_alpha(70)),
+    );
     p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(15.5),
-        Color32::WHITE,
+        egui::FontId::new(15.0, theme::semibold()),
+        text_color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -431,7 +471,7 @@ fn header(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut Engine)
             record_button(ui, st, project, engine);
             ui.add_space(4.0);
             if engine.stats().master.voice_active {
-                theme::chip(ui, "ON MIC", theme::BG, theme::CYAN)
+                theme::chip(ui, "ON MIC", theme::BG, theme::MINT)
                     .on_hover_text("Your voice chain hears you talking");
             }
         });
@@ -446,12 +486,28 @@ fn go_live_button(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut
     };
     match engine.streaming_status() {
         None if st.countdown.is_some() => {
-            if gradient_button(ui, size, "Cancel", theme::RAISED, theme::RAISED).clicked() {
+            if gradient_button(
+                ui,
+                size,
+                "Cancel",
+                &[theme::HOVER, theme::RAISED],
+                theme::TEXT,
+                false,
+            )
+            .clicked()
+            {
                 st.countdown = None;
             }
         }
         None => {
-            let r = gradient_button(ui, size, "GO LIVE", theme::ACCENT, theme::CYAN);
+            let r = gradient_button(
+                ui,
+                size,
+                "GO LIVE",
+                &[theme::GOLD_LIGHT, theme::ACCENT, theme::GOLD_DEEP],
+                theme::ON_GOLD,
+                true,
+            );
             let r = match &st.stream_error {
                 Some(e) => r.on_hover_text(format!("Last try failed: {e}")),
                 None => r.on_hover_text("Start streaming after a 3 second countdown"),
@@ -477,7 +533,14 @@ fn go_live_button(ui: &mut Ui, st: &mut UiState, project: &Project, engine: &mut
                     ("Stream ended".to_string(), theme::RAISED)
                 }
             };
-            let mut r = gradient_button(ui, size, &label, fill, fill);
+            let mut r = gradient_button(
+                ui,
+                size,
+                &label,
+                &[fill.lerp_to_gamma(Color32::WHITE, 0.15), fill],
+                Color32::WHITE,
+                false,
+            );
             r = match &s.state {
                 OutputState::Failed(e) => r.on_hover_text(format!("{e}. Click to reset.")),
                 OutputState::Running if s.dropped_packets > 0 => r.on_hover_text(format!(
@@ -816,7 +879,7 @@ fn add_bar(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
             let on = !st.no_snap;
             let text = if on { "Snap on" } else { "Snap off" };
             let b = egui::Button::new(egui::RichText::new(text).color(if on {
-                Color32::from_rgb(0xC4, 0xB5, 0xFD)
+                theme::GOLD_LIGHT
             } else {
                 theme::WEAK
             }))
@@ -840,11 +903,11 @@ fn add_bar(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
 /// A colour per scene for cards without a picture, from its id.
 fn scene_tint(id: Id) -> Color32 {
     const TINTS: [Color32; 5] = [
-        Color32::from_rgb(0x3B, 0x2A, 0x6E),
-        Color32::from_rgb(0x12, 0x4A, 0x5A),
-        Color32::from_rgb(0x1E, 0x3A, 0x5F),
-        Color32::from_rgb(0x4A, 0x1F, 0x4F),
-        Color32::from_rgb(0x1F, 0x4A, 0x3A),
+        Color32::from_rgb(0x2B, 0x33, 0x45),
+        Color32::from_rgb(0x3A, 0x30, 0x24),
+        Color32::from_rgb(0x24, 0x3A, 0x3A),
+        Color32::from_rgb(0x3A, 0x2A, 0x34),
+        Color32::from_rgb(0x2A, 0x36, 0x2C),
     ];
     TINTS[(id.0 % TINTS.len() as u64) as usize]
 }
@@ -1145,7 +1208,12 @@ fn status_bar(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
     let stat = |ui: &mut Ui, text: String| theme::chip(ui, text, theme::WEAK, theme::CARD);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        stat(ui, format!("{:.0} fps", s.fps));
+        let fps_ok = s.encoder_dropped_frames + s.skipped_frames == 0;
+        theme::dot_chip(
+            ui,
+            format!("{:.0} fps", s.fps),
+            if fps_ok { theme::GOOD } else { theme::WARN },
+        );
         stat(ui, format!("render {:.1} ms", s.render_ms));
         stat(ui, format!("RAM {} MB", s.private_bytes / (1024 * 1024)));
         if let Some(enc) = &s.video_encoder {
@@ -1171,7 +1239,7 @@ fn status_bar(ui: &mut Ui, st: &mut UiState, engine: &Engine) {
             );
         }
         if let Some(note) = &st.update {
-            theme::chip(ui, note.clone(), theme::CYAN, theme::CARD);
+            theme::chip(ui, note.clone(), theme::MINT, theme::CARD);
         }
         if let Some((msg, at)) = &st.message {
             if at.elapsed() < Duration::from_secs(8) {
@@ -2385,7 +2453,7 @@ fn mixer(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine) 
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         let mic = matches!(a.kind, AudioSourceKind::Microphone { .. });
                                         if mic {
-                                            pill(ui, &mut a.voice_fx, "Voice", theme::CYAN, VOICE_TIP);
+                                            pill(ui, &mut a.voice_fx, "Voice", theme::MINT, VOICE_TIP);
                                         } else {
                                             pill(ui, &mut a.duck, "Duck", theme::ACCENT_HOVER, DUCK_TIP);
                                         }
@@ -2691,12 +2759,14 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut En
     ui.painter().rect_filled(
         avail,
         CornerRadius::same(theme::RADIUS),
-        Color32::from_rgb(0x05, 0x07, 0x0B),
+        Color32::from_rgb(0x08, 0x09, 0x0C),
     );
     let avail = avail.shrink(6.0);
     let fit =
         Rect::new(avail.min.x, avail.min.y, avail.width(), avail.height()).fit_aspect(cw / ch);
     let rect = ERect::from_min_size(Pos2::new(fit.x, fit.y), Vec2::new(fit.w, fit.h));
+    ui.painter()
+        .add(theme::card_shadow().as_shape(rect, CornerRadius::same(2)));
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.image(
@@ -2804,12 +2874,12 @@ fn preview(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &mut En
 
     if let Some(item) = st.selected.and_then(|id| project.active().item(id)) {
         let r = to_screen(&item.rect);
-        let stroke = Stroke::new(1.5, theme::CYAN);
+        let stroke = Stroke::new(1.5, theme::ACCENT);
         painter.rect_stroke(r, CornerRadius::ZERO, stroke, StrokeKind::Inside);
         painter.rect_filled(
             ERect::from_center_size(r.max, Vec2::splat(HANDLE)),
             CornerRadius::ZERO,
-            theme::CYAN,
+            theme::ACCENT,
         );
         if st.drag.is_some() {
             // Live numbers while dragging, so placing a webcam in a frame is exact.
@@ -2994,7 +3064,7 @@ fn go_live_overlay(
             let speed = 0.55 + 0.45 * ((i * 7 % 11) as f32 / 10.0);
             let d = k * speed * rect.height() * 0.5;
             let p = c + Vec2::angled(a) * d + Vec2::new(0.0, 40.0 * t * t);
-            let color = [theme::LIVE, theme::ACCENT_HOVER, theme::CYAN, theme::WARN][i % 4];
+            let color = [theme::LIVE, theme::ACCENT_HOVER, theme::MINT, theme::WARN][i % 4];
             painter.circle_filled(p, 3.0 * fade + 0.5, color.gamma_multiply(fade));
         }
         // Banner pops in with a little overshoot, holds, then fades.
