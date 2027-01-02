@@ -813,6 +813,7 @@ fn add_bar(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
                     c.name.clone(),
                     VideoSourceKind::Webcam {
                         device_id: c.id.clone(),
+                        focus: None,
                     },
                 );
             }
@@ -829,6 +830,7 @@ fn add_bar(ui: &mut Ui, st: &mut UiState, project: &mut Project) {
                             c.name.clone(),
                             VideoSourceKind::Webcam {
                                 device_id: c.id.clone(),
+                        focus: None,
                             },
                         );
                         ui.close();
@@ -1338,7 +1340,10 @@ fn sources(ui: &mut Ui, st: &mut UiState, project: &mut Project, engine: &Engine
                                 project,
                                 st,
                                 c.name.clone(),
-                                VideoSourceKind::Webcam { device_id: c.id },
+                                VideoSourceKind::Webcam {
+                                    device_id: c.id,
+                                    focus: None,
+                                },
                             );
                             ui.close();
                         }
@@ -1470,6 +1475,9 @@ fn properties(
     if let VideoSourceKind::Color { rgba } = &mut item.source {
         ui.color_edit_button_srgba_unmultiplied(rgba);
     }
+    if let VideoSourceKind::Webcam { focus, .. } = &mut item.source {
+        webcam_properties(ui, item.id, focus, engine);
+    }
     if let VideoSourceKind::Browser { url, width, height } = &mut item.source {
         // Edits go to a buffer: changing the source re-creates the page.
         if st
@@ -1515,6 +1523,89 @@ fn properties(
         if let Some(err) = engine.source_error(item.id) {
             ui.colored_label(Color32::LIGHT_RED, err);
         }
+    }
+}
+
+/// Camera info, focus lock and restart for a webcam source.
+fn webcam_properties(ui: &mut Ui, id: Id, focus: &mut Option<i32>, engine: &Engine) {
+    // Info first: a "focus now" that finishes in between is still picked up.
+    let info = engine.webcam_info(id);
+    if let Some(v) = engine.take_webcam_locked_focus(id) {
+        *focus = Some(v);
+    }
+    let Some(info) = info else {
+        if let Some(err) = engine.source_error(id) {
+            ui.colored_label(Color32::LIGHT_RED, err);
+        } else {
+            ui.weak("Starting camera...");
+        }
+        return;
+    };
+    let camera = format!(
+        "Camera: {}x{} at {:.0} fps",
+        info.width, info.height, info.fps
+    );
+    if info.height < 720 {
+        ui.colored_label(Color32::from_rgb(0xF5, 0xB7, 0x3B), camera)
+            .on_hover_text(
+                "Low resolution. Another app (Discord, Zoom, a browser) may be using the \
+                 camera: close its video and click Restart camera.",
+            );
+    } else {
+        ui.weak(camera);
+    }
+    match info.focus_range {
+        None => {
+            ui.weak("This camera has no adjustable focus.");
+        }
+        Some(range) => {
+            ui.horizontal(|ui| {
+                let mut locked = focus.is_some();
+                if ui
+                    .checkbox(&mut locked, "Lock focus")
+                    .on_hover_text(
+                        "Stops autofocus from drifting and going blurry. \
+                         Drag the slider until your face is sharp.",
+                    )
+                    .changed()
+                {
+                    if locked {
+                        // Lock wherever autofocus lands on the user.
+                        engine.webcam_focus_now(id);
+                    } else {
+                        *focus = None;
+                    }
+                }
+                if info.focusing {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    ui.add(egui::Spinner::new());
+                    ui.weak("Focusing...");
+                } else if ui
+                    .button("Focus now")
+                    .on_hover_text(
+                        "Sit where you'll be, then click: the camera focuses on you \
+                         and locks there.",
+                    )
+                    .clicked()
+                {
+                    engine.webcam_focus_now(id);
+                }
+            });
+            if let Some(v) = focus {
+                ui.add(
+                    egui::Slider::new(v, range.min..=range.max)
+                        .step_by(range.step as f64)
+                        .text("Focus"),
+                );
+            }
+        }
+    }
+    if ui
+        .button("Restart camera")
+        .on_hover_text("Same as turning the camera off and on again")
+        .clicked()
+    {
+        engine.reload_source(id);
     }
 }
 

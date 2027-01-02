@@ -70,8 +70,13 @@ pub enum VideoSourceKind {
     Monitor { index: u32 },
     /// A top-level window, matched by title (and executable name when known).
     Window { title: String, exe: Option<String> },
-    /// A webcam, by Media Foundation symbolic link.
-    Webcam { device_id: String },
+    /// A webcam, by Media Foundation symbolic link. `focus` is a locked
+    /// manual focus position; `None` leaves the camera's autofocus on.
+    Webcam {
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<i32>,
+    },
     /// A still image file (PNG, JPEG, BMP, ...).
     Image { path: PathBuf },
     /// A solid color, straight (non-premultiplied) RGBA.
@@ -94,6 +99,18 @@ impl VideoSourceKind {
             VideoSourceKind::Image { .. } => "Image",
             VideoSourceKind::Color { .. } => "Color",
             VideoSourceKind::Browser { .. } => "Browser",
+        }
+    }
+
+    /// True if both open the same device or content, ignoring settings that
+    /// can change while it runs (a webcam's focus).
+    pub fn same_source(&self, other: &VideoSourceKind) -> bool {
+        match (self, other) {
+            (
+                VideoSourceKind::Webcam { device_id: a, .. },
+                VideoSourceKind::Webcam { device_id: b, .. },
+            ) => a == b,
+            _ => self == other,
         }
     }
 }
@@ -712,6 +729,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webcam_focus_keeps_the_same_source() {
+        let cam = |id: &str, focus| VideoSourceKind::Webcam {
+            device_id: id.into(),
+            focus,
+        };
+        assert!(cam("a", None).same_source(&cam("a", Some(40))));
+        assert!(!cam("a", None).same_source(&cam("b", None)));
+        // Old projects without a focus field still load.
+        let old: VideoSourceKind =
+            serde_json::from_str(r#"{"type":"webcam","device_id":"a"}"#).unwrap();
+        assert_eq!(old, cam("a", None));
+    }
+
+    #[test]
     fn guesses_device_kind() {
         use DeviceKind::*;
         assert_eq!(
@@ -807,6 +838,7 @@ mod tests {
                 "Cam",
                 VideoSourceKind::Webcam {
                     device_id: "x".into(),
+                    focus: None,
                 },
             )
             .unwrap();
@@ -848,6 +880,7 @@ mod tests {
                 "Cam",
                 VideoSourceKind::Webcam {
                     device_id: "x".into(),
+                    focus: None,
                 },
             )
             .unwrap();
@@ -869,6 +902,7 @@ mod tests {
                 "Cam",
                 VideoSourceKind::Webcam {
                     device_id: "x".into(),
+                    focus: None,
                 },
             )
             .unwrap();

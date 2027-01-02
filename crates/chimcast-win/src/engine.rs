@@ -69,8 +69,8 @@ impl Source {
                 })
                 .and_then(|h| ScreenCapture::window(device, h))
                 .map(Source::Screen),
-            VideoSourceKind::Webcam { device_id } => {
-                webcam::Webcam::start(device, device_id).map(Source::Webcam)
+            VideoSourceKind::Webcam { device_id, focus } => {
+                webcam::Webcam::start(device, device_id, *focus).map(Source::Webcam)
             }
             VideoSourceKind::Image { path } => image::load(device, path).map(Source::Image),
             VideoSourceKind::Color { rgba } => Ok(Source::Color(rgba.map(|c| c as f32 / 255.0))),
@@ -285,7 +285,38 @@ impl Engine {
         }
     }
 
-    /// Reloads a browser source's page; one that failed to open is created again.
+    /// What a webcam source is delivering, and its focus range.
+    pub fn webcam_info(&self, item: Id) -> Option<webcam::WebcamInfo> {
+        match &self.shared.video.lock().unwrap().get(&item)?.source {
+            Source::Webcam(w) => Some(w.info()),
+            _ => None,
+        }
+    }
+
+    /// Lets a webcam autofocus once, then locks focus where it landed.
+    pub fn webcam_focus_now(&self, item: Id) {
+        if let Some(Source::Webcam(w)) = self
+            .shared
+            .video
+            .lock()
+            .unwrap()
+            .get(&item)
+            .map(|s| &s.source)
+        {
+            w.focus_now();
+        }
+    }
+
+    /// The focus a finished `webcam_focus_now` locked at, once, to save.
+    pub fn take_webcam_locked_focus(&self, item: Id) -> Option<i32> {
+        match &self.shared.video.lock().unwrap().get(&item)?.source {
+            Source::Webcam(w) => w.take_locked_focus(),
+            _ => None,
+        }
+    }
+
+    /// Reloads a browser source's page; one that failed to open, and any
+    /// webcam (like unplugging it and back), is created again.
     pub fn reload_source(&self, item: Id) {
         let mut video = self.shared.video.lock().unwrap();
         let failed = match video.get(&item).map(|s| &s.source) {
@@ -293,7 +324,7 @@ impl Engine {
                 b.reload();
                 false
             }
-            Some(Source::Browser(_)) => true,
+            Some(Source::Browser(_)) | Some(Source::Webcam(_)) => true,
             _ => false,
         };
         if failed {
@@ -382,8 +413,23 @@ impl Engine {
 
     fn sync_video(&self, items: &[SceneItem]) {
         let mut video = self.shared.video.lock().unwrap();
-        video.retain(|id, slot| items.iter().any(|i| i.id == *id && i.source == slot.kind));
+        video.retain(|id, slot| {
+            items
+                .iter()
+                .any(|i| i.id == *id && i.source.same_source(&slot.kind))
+        });
         for item in items {
+            // Settings that change while running (webcam focus) go straight in.
+            if let Some(slot) = video.get_mut(&item.id) {
+                if slot.kind != item.source {
+                    slot.kind = item.source.clone();
+                    if let (Source::Webcam(w), VideoSourceKind::Webcam { focus, .. }) =
+                        (&slot.source, &item.source)
+                    {
+                        w.set_focus(*focus);
+                    }
+                }
+            }
             let reopen = video.get(&item.id).is_none_or(|s| s.source.needs_reopen());
             if reopen {
                 let source = Source::open(&self.shared.device, &item.source);
